@@ -48,6 +48,7 @@ from backend.app.tour_swarm.tools import (
     fetch_weather_evidence,
     normalize_verified_url,
     parse_trip_query_fallback,
+    resolve_trip_bases,
 )
 
 logger = logging.getLogger(__name__)
@@ -390,6 +391,9 @@ async def run_triage(
         merged = _normalize_dates(TripConstraints(**base), prefer_duration=sub_has_dur_or_ci and not sub_has_checkout)
         if not merged.currency:
             merged = merged.model_copy(update={"currency": detect_currency(query, merged.destination)})
+        if not merged.route_bases:
+            bases = resolve_trip_bases(merged.destination or "", merged.duration_days or 3, query=query)
+            merged = merged.model_copy(update={"route_bases": bases})
         trace = AgentTrace(
             agent="triage",
             display_name="Concierge Triage",
@@ -427,6 +431,7 @@ async def run_triage(
     tool_used = "Regex Parser"
     status_val = "fallback" if settings.GROQ_API_KEY else "ok"
 
+    triage_bases: List[str] = []
     # Optional structured LLM triage (6s cap)
     if settings.GROQ_API_KEY:
         try:
@@ -453,6 +458,8 @@ async def run_triage(
                 dest_suggestions = [
                     str(s).strip() for s in (parsed.get("destination_suggestions") or []) if isinstance(s, str) and s.strip()
                 ][:4]
+                if isinstance(parsed.get("route_bases"), list):
+                    triage_bases = [str(b).strip() for b in parsed["route_bases"] if isinstance(b, str) and b.strip()][:4]
                 thinking_note = str(parsed.get("thinking_note") or "").strip()
                 if intent == "refine":
                     raw_ref = parsed.get("refresh_specialists")
@@ -495,8 +502,16 @@ async def run_triage(
         )
         if dest_changed:
             refresh_specialists = ["weather", "stays", "experiences", "transit"]
-        elif refresh_specialists == ["weather", "stays", "experiences", "transit"]:
-            refresh_specialists = _infer_refine_specialists(query)
+            merged = merged.model_copy(
+                update={"route_bases": resolve_trip_bases(merged.destination or "", merged.duration_days or 3, query=query, triage_bases=triage_bases)}
+            )
+        else:
+            if not merged.route_bases or triage_bases:
+                merged = merged.model_copy(
+                    update={"route_bases": resolve_trip_bases(merged.destination or "", merged.duration_days or 3, query=query, triage_bases=triage_bases or merged.route_bases)}
+                )
+            if refresh_specialists == ["weather", "stays", "experiences", "transit"]:
+                refresh_specialists = _infer_refine_specialists(query)
         trace = AgentTrace(
             agent="triage",
             display_name="Concierge Triage",
@@ -550,6 +565,9 @@ async def run_triage(
         return "needs_clarification", regex_constraints, req, [], trace
 
     merged = _normalize_dates(regex_constraints)
+    bases = resolve_trip_bases(merged.destination or "", merged.duration_days or 3, query=query, triage_bases=triage_bases)
+    merged = merged.model_copy(update={"route_bases": bases})
+    bases_note = f" across {' → '.join(bases)}" if len(bases) > 1 else ""
     trace = AgentTrace(
         agent="triage",
         display_name="Concierge Triage",
@@ -557,7 +575,7 @@ async def run_triage(
         primary_tool="Groq Structured Triage",
         tool_used=tool_used,
         latency_ms=int((time.monotonic() - t0) * 1000),
-        thinking_summary=thinking_note or f"Extracted {merged.destination} ({merged.duration_days}d, {merged.adults} adults); ready for parallel research.",
+        thinking_summary=thinking_note or f"Extracted {merged.destination} ({merged.duration_days}d, {merged.adults} adults{bases_note}); ready for parallel research.",
         confidence="high",
     )
     return "run_swarm", merged, None, ["weather", "stays", "experiences", "transit"], trace
@@ -583,19 +601,25 @@ async def run_specialists_parallel(
     co = constraints.checkout or (datetime.date.fromisoformat(ci) + datetime.timedelta(days=dur)).isoformat()
     adults = constraints.adults or 2
     currency = constraints.currency or detect_currency("", dest)
+    route_bases = constraints.route_bases or resolve_trip_bases(dest, dur)
+    weather_dest = route_bases[0] if len(route_bases) > 1 else dest
 
     tasks: Dict[str, Any] = {}
     if "weather" in refresh_agents or "weather" not in evidence:
-        tasks["weather"] = fetch_weather_evidence(dest, ci, co, dur)
+        tasks["weather"] = fetch_weather_evidence(weather_dest, ci, co, dur)
     if "stays" in refresh_agents or "stays" not in evidence:
         tasks["stays"] = fetch_stays_evidence(
             dest, ci, co, adults, constraints.children, constraints.budget_tier,
             constraints.budget_max_per_night, currency, constraints.interests,
+            route_bases=route_bases,
         )
     if "experiences" in refresh_agents or "experiences" not in evidence:
         tasks["experiences"] = fetch_experiences_evidence(dest, constraints.interests, constraints.dietary)
     if "transit" in refresh_agents or "transit" not in evidence:
-        tasks["transit"] = fetch_transit_and_budget_evidence(dest, constraints.origin, constraints.budget_tier, currency)
+        tasks["transit"] = fetch_transit_and_budget_evidence(
+            dest, constraints.origin, constraints.budget_tier, currency,
+            route_bases=route_bases,
+        )
 
     # Record skipped specialists cleanly on refine
     for name, label in _LANE_LABELS.items():
@@ -664,6 +688,19 @@ async def run_specialists_parallel(
     return evidence, verified_urls, corpus_map, traces
 
 
+def _trim_items(items: List[Any], max_items: int, text_limit: int = 260) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for raw in (items or [])[:max_items]:
+        if not isinstance(raw, dict):
+            continue
+        cp = dict(raw)
+        for key in ("snippet", "content", "raw"):
+            if isinstance(cp.get(key), str) and len(cp[key]) > text_limit:
+                cp[key] = cp[key][:text_limit]
+        out.append(cp)
+    return out
+
+
 def _compact_evidence_for_planner(
     constraints: TripConstraints,
     evidence: Dict[str, Any],
@@ -676,18 +713,20 @@ def _compact_evidence_for_planner(
 
     payload = {
         "constraints": constraints.model_dump(exclude_none=True),
+        "route_bases": constraints.route_bases or [constraints.destination or ""],
         "weather_summary": (evidence.get("weather") or {}).get("summary", ""),
         "weather_days": weather_days,
         "stays_note": stays_ev.get("note", ""),
         "stays_is_guide_only": bool(stays_ev.get("is_guide_only")),
-        "stays_evidence": (stays_ev.get("items") or [])[:8],
-        "attractions_evidence": (exp_ev.get("attractions") or [])[:5],
-        "dining_evidence": (exp_ev.get("dining") or [])[:4],
-        "transit_evidence": (tr_ev.get("transit") or [])[:4],
+        "stays_evidence": _trim_items(stays_ev.get("items") or [], 12, 280),
+        "attractions_evidence": _trim_items(exp_ev.get("attractions") or [], 5, 240),
+        "dining_evidence": _trim_items(exp_ev.get("dining") or [], 4, 220),
+        "transit_evidence": _trim_items(tr_ev.get("transit") or [], 8, 240),
+        "route_legs": (tr_ev.get("route_legs") or []),
         "sourced_budget_lines": (tr_ev.get("sourced_budget_lines") or [])[:4],
-        "VERIFIED_URLS": verified_urls[:24],
+        "VERIFIED_URLS": verified_urls[:32],
     }
-    return json.dumps(payload, ensure_ascii=False)[:14000]
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _collect_partial_sources(evidence: Dict[str, Any]) -> List[SourceCitation]:
@@ -788,7 +827,7 @@ async def run_planner(
         user_prompt += f"\n\nPREVIOUS_PLAN_SUMMARY:\n{prior_plan.model_dump_json(exclude={'markdown_export'})[:3000]}"
 
     try:
-        llm = get_llm(temperature=0.1, max_tokens=6500)
+        llm = get_llm(temperature=0.1, max_tokens=8192)
         resp = await asyncio.wait_for(
             llm.ainvoke(
                 [
@@ -796,7 +835,7 @@ async def run_planner(
                     HumanMessage(content=user_prompt),
                 ]
             ),
-            timeout=_remaining_budget(deadline_ts, 22.0),
+            timeout=_remaining_budget(deadline_ts, 24.0),
         )
         parsed, think_tags = extract_json_and_think(str(resp.content or ""))
         if not parsed:
@@ -831,17 +870,20 @@ async def run_planner(
                     is_primary=is_prim,
                     # Never trust LLM-supplied is_guide_only flag (prevents grounding bypass).
                     is_guide_only=ev_is_guide_only,
+                    base_location=str(s["base_location"]).strip()[:60] if s.get("base_location") else None,
                 )
             )
 
         days_out: List[ItineraryDay] = []
         ci_date = datetime.date.fromisoformat(ci)
+        valid_stay_actions = {"check_in", "stay", "switch_base", "check_out"}
         for idx, d in enumerate(parsed.get("days") or []):
             if not isinstance(d, dict):
                 continue
             d_num = _safe_int(d.get("day_number"), idx + 1)
             # Force sequential trip dates from checkin so LLM cannot shift dates past rain alerts.
             d_date = (ci_date + datetime.timedelta(days=idx)).isoformat()
+            raw_sa = str(d.get("stay_action") or "").strip().lower()
             slots_out: List[ActivitySlot] = []
             for sl in d.get("slots") or []:
                 if not isinstance(sl, dict) or not str(sl.get("title") or "").strip():
@@ -867,6 +909,12 @@ async def run_planner(
                     day_number=d_num,
                     date=d_date,
                     theme=str(d.get("theme") or f"Day {d_num} Exploration").strip()[:120],
+                    overnight_base=str(d["overnight_base"]).strip()[:60] if d.get("overnight_base") else None,
+                    stay_action=(raw_sa if raw_sa in valid_stay_actions else None),  # type: ignore[arg-type]
+                    stay_name=str(d["stay_name"]).strip()[:160] if d.get("stay_name") else None,
+                    stay_url=str(d["stay_url"]).strip() if d.get("stay_url") else None,
+                    transit_from_prev=str(d["transit_from_prev"]).strip()[:240] if d.get("transit_from_prev") else None,
+                    transit_url=str(d["transit_url"]).strip() if d.get("transit_url") else None,
                     slots=slots_out,
                 )
             )
@@ -901,6 +949,7 @@ async def run_planner(
             weather_days=weather_days,
             stays=stays_out,
             stays_note=str(parsed.get("stays_note") or (evidence.get("stays") or {}).get("note") or "").strip() or None,
+            route_bases=list(constraints.route_bases or []),
             days=days_out,
             packing_list=[str(p).strip()[:100] for p in (parsed.get("packing_list") or []) if str(p).strip()][:12],
             transit_tips=[str(t).strip()[:200] for t in (parsed.get("transit_tips") or []) if str(t).strip()][:6],
@@ -992,32 +1041,111 @@ def _name_grounded_in_corpus(name: str, corpus_lower: str) -> bool:
     return matched >= needed
 
 
-def _find_matching_stay_snippet(stay: StayOption, stay_items: List[Dict[str, Any]]) -> Tuple[str, Optional[str]]:
-    """Binds a stay strictly to its own evidence item snippet and canonical URL (prevents cross-source mismatch)."""
+def _find_matching_stay_snippet(stay: StayOption, stay_items: List[Dict[str, Any]]) -> Tuple[str, Optional[str], Optional[str]]:
+    """Binds a stay strictly to its own evidence item snippet, canonical URL, and base hub."""
     stay_url = normalize_verified_url(stay.url)
     for item in stay_items:
         if not isinstance(item, dict):
             continue
+        b_loc = str(item.get("base_location")).strip()[:60] if item.get("base_location") else None
         if "raw" in item:
             raw_txt = str(item.get("raw") or "")
             idx = raw_txt.lower().find(stay.name.strip().lower())
             if idx != -1:
                 window = raw_txt[max(0, idx - 80) : idx + 320]
-                return window, stay_url
+                return window, stay_url, b_loc
             continue
         item_url = normalize_verified_url(item.get("url"))
         combined = f"{item.get('title', '')} — {item.get('snippet', '')}"
         if stay_url and item_url and stay_url == item_url:
             if _name_grounded_in_corpus(stay.name, combined.lower()):
-                return combined, item_url
+                return combined, item_url, b_loc
     for item in stay_items:
         if not isinstance(item, dict) or "raw" in item:
             continue
+        b_loc = str(item.get("base_location")).strip()[:60] if item.get("base_location") else None
         item_url = normalize_verified_url(item.get("url"))
         combined = f"{item.get('title', '')} — {item.get('snippet', '')}"
         if _name_grounded_in_corpus(stay.name, combined.lower()):
-            return combined, item_url
-    return "", None
+            return combined, item_url, b_loc
+    return "", None, None
+
+
+def _base_matches(a: Optional[str], b: Optional[str]) -> bool:
+    if not a or not b:
+        return False
+    al = a.strip().lower()
+    bl = b.strip().lower()
+    return al == bl or al in bl or bl in al
+
+
+def _pick_grounded_stay_for_base(
+    requested_name: Optional[str],
+    base_name: str,
+    clean_stays: List[StayOption],
+    prev_stay_name: Optional[str] = None,
+    same_base_as_prev: bool = False,
+) -> Optional[StayOption]:
+    """Selects a grounded stay strictly belonging to base_name (never cross-city mismatch!)."""
+    if not clean_stays:
+        return None
+    # Restrict strictly to stays tagged for base_name when multi-base tags exist
+    has_tagged = any(bool(s.base_location) for s in clean_stays)
+    pool = [s for s in clean_stays if _base_matches(s.base_location, base_name)] if has_tagged else list(clean_stays)
+    if not pool:
+        # Fail closed when this hub has zero grounded stays — never assign another city's hotel!
+        return None
+    if requested_name:
+        req_low = requested_name.strip().lower()
+        exact = next((s for s in pool if s.name.strip().lower() == req_low), None)
+        if exact:
+            return exact
+        fuzzy = next((s for s in pool if _name_grounded_in_corpus(requested_name, s.name.lower()) or _name_grounded_in_corpus(s.name, req_low)), None)
+        if fuzzy:
+            return fuzzy
+    if same_base_as_prev and prev_stay_name:
+        keep_prev = next((s for s in pool if s.name.strip().lower() == prev_stay_name.strip().lower()), None)
+        if keep_prev:
+            return keep_prev
+    prim = next((s for s in pool if s.is_primary), None)
+    return prim or pool[0]
+
+
+def _build_base_blocks(days: List[ItineraryDay]) -> List[Dict[str, Any]]:
+    """Collapses contiguous overnight nights into booking blocks with exact check-in/out dates."""
+    blocks: List[Dict[str, Any]] = []
+    for d in days:
+        if d.stay_action == "check_out":
+            continue
+        base = (d.overnight_base or "").strip()
+        if not base:
+            continue
+        try:
+            d_dt = datetime.date.fromisoformat(d.date)
+            next_day = (d_dt + datetime.timedelta(days=1)).isoformat()
+        except ValueError:
+            next_day = d.date
+        s_name = d.stay_name
+        if blocks and blocks[-1]["base"].lower() == base.lower() and (blocks[-1]["stay_name"] or "") == (s_name or ""):
+            blocks[-1]["end_day"] = d.day_number
+            blocks[-1]["nights"] += 1
+            blocks[-1]["checkout"] = next_day
+        else:
+            blocks.append(
+                {
+                    "base": base,
+                    "start_day": d.day_number,
+                    "end_day": d.day_number,
+                    "nights": 1,
+                    "checkin": d.date,
+                    "checkout": next_day,
+                    "stay_name": s_name,
+                    "stay_url": d.stay_url,
+                    "stay_price_per_night": d.stay_price_per_night,
+                    "stay_currency": d.stay_currency,
+                }
+            )
+    return blocks
 
 
 def _find_matching_slot_snippet(title: str, slot_url: Optional[str], exp_transit_items: List[Dict[str, Any]]) -> str:
@@ -1076,25 +1204,41 @@ def render_plan_markdown(plan: TripPlan, audit: CriticAudit) -> str:
                 flag = " ⚠️" if wd.rain_alert else ""
                 lines.append(f"| {wd.date} | {_md_escape_text(wd.condition)}{flag} | {hi} | {lo} | {rp} |")
         lines.append("")
+    if plan.base_blocks:
+        route_summary = " → ".join(
+            f"{_md_escape_text(b['base'])} ({b['nights']}n)" for b in plan.base_blocks
+        )
+        lines.extend([f"**Route & Bases:** {route_summary}", ""])
     if plan.stays:
         lines.append("### Verified Stays & Neighborhoods")
         for s in plan.stays:
+            base_tag = f" [{_md_escape_text(s.base_location)}" + (f" · {s.nights_label}" if s.nights_label else "") + "]" if s.base_location else ""
             price_txt = f" — {s.price_currency or plan.currency} {s.price_per_night:,.0f}/night" if s.price_per_night else " — Check live rate"
             link_txt = f" ([source]({_md_safe_url(s.url)}))" if s.url else ""
-            lines.append(f"- **{_md_escape_text(s.name)}**{price_txt}{link_txt}: {_md_escape_text(s.description)}")
+            lines.append(f"- **{_md_escape_text(s.name)}**{base_tag}{price_txt}{link_txt}: {_md_escape_text(s.description)}")
         if plan.stays_note:
             lines.append(f"\n*{_md_escape_text(plan.stays_note)}*")
         lines.append("")
     if plan.days:
-        primary_stay = next((s for s in plan.stays if s.is_primary), plan.stays[0] if plan.stays else None)
         lines.append("### Day-by-Day Itinerary")
-        for idx_d, d in enumerate(plan.days):
-            lines.append(f"#### Day {d.day_number} ({d.date}) — {_md_escape_text(d.theme)}")
-            if primary_stay:
-                label = "Check-out" if idx_d == len(plan.days) - 1 and len(plan.days) > 1 else ("Check-in / Stay" if idx_d == 0 else "Overnight Stay")
-                p_txt = f" ({primary_stay.price_currency or plan.currency} {primary_stay.price_per_night:,.0f}/night)" if primary_stay.price_per_night else ""
-                lnk = f" ([listing]({_md_safe_url(primary_stay.url)}))" if primary_stay.url else ""
-                lines.append(f"- **{label}:** {_md_escape_text(primary_stay.name)}{p_txt}{lnk}")
+        action_labels = {
+            "check_in": "Check-in & Stay",
+            "stay": "Overnight Stay",
+            "switch_base": "Move Base & Check-in",
+            "check_out": "Check-out",
+        }
+        for d in plan.days:
+            base_suffix = f" · Base: {_md_escape_text(d.overnight_base)}" if d.overnight_base else ""
+            lines.append(f"#### Day {d.day_number} ({d.date}) — {_md_escape_text(d.theme)}{base_suffix}")
+            if d.transit_from_prev and d.stay_action == "switch_base":
+                t_lnk = f" ([transit]({_md_safe_url(d.transit_url)}))" if d.transit_url else ""
+                lines.append(f"- **Transit:** {_md_escape_text(d.transit_from_prev)}{t_lnk}")
+            if d.stay_name:
+                label = action_labels.get(d.stay_action or "stay", "Overnight Stay")
+                p_txt = f" ({d.stay_currency or plan.currency} {d.stay_price_per_night:,.0f}/night)" if d.stay_price_per_night else ""
+                dates_txt = f" [{d.stay_checkin} → {d.stay_checkout}]" if (d.stay_checkin and d.stay_checkout) else ""
+                lnk = f" ([listing]({_md_safe_url(d.stay_url)}))" if d.stay_url else ""
+                lines.append(f"- **{label}:** {_md_escape_text(d.stay_name)}{p_txt}{dates_txt}{lnk}")
             for sl in d.slots:
                 tag = " *(swapped indoors for rain)*" if sl.rain_swapped else (" *(rain warning)*" if sl.rain_warning else "")
                 link = f" ([source]({_md_safe_url(sl.url)}))" if sl.url else ""
@@ -1159,7 +1303,7 @@ async def run_critic(
         if s.url and (not url or url not in allowed_urls):
             audit.urls_removed += 1
             url = None
-        stay_snippet, matched_stay_url = _find_matching_stay_snippet(s, stays_items)
+        stay_snippet, matched_stay_url, matched_base = _find_matching_stay_snippet(s, stays_items)
         # Rebind stay URL to the exact source snippet that mentions this stay (fixes cross-article URL bugs).
         if matched_stay_url and matched_stay_url in allowed_urls:
             if url and url != matched_stay_url:
@@ -1182,6 +1326,7 @@ async def run_critic(
         if s.is_primary and not primary_assigned:
             is_prim = True
             primary_assigned = True
+        resolved_base = matched_base or s.base_location or (constraints.route_bases[0] if constraints.route_bases else constraints.destination)
         clean_stays.append(
             s.model_copy(
                 update={
@@ -1193,20 +1338,28 @@ async def run_critic(
                     "reviews_count": reviews,
                     "is_primary": is_prim,
                     "is_guide_only": ev_is_guide_only,
+                    "base_location": resolved_base,
                 }
             )
         )
     if clean_stays and not primary_assigned:
         clean_stays[0] = clean_stays[0].model_copy(update={"is_primary": True})
 
-    # 2. Ground days/slots, force sequential trip dates, clean rain-swaps strictly
+    # 2. Ground days/slots, force sequential trip dates, assign per-day hub stay + transit leg
     weather_by_date = {wd.date: wd for wd in plan.weather_days}
     try:
         ci_date = datetime.date.fromisoformat(constraints.checkin or plan.checkin)
     except ValueError:
         ci_date = datetime.date.today() + datetime.timedelta(days=1)
+    planned_bases = list(constraints.route_bases or plan.route_bases or [])
+    if not planned_bases and (constraints.destination or plan.destination):
+        planned_bases = [constraints.destination or plan.destination]
+    checkout_str = constraints.checkout or plan.checkout
+    num_days_out = max(1, len(plan.days))
 
     clean_days: List[ItineraryDay] = []
+    prev_base: Optional[str] = None
+    prev_stay_name: Optional[str] = None
     for idx, d in enumerate(plan.days):
         forced_date = (ci_date + datetime.timedelta(days=idx)).isoformat()
         wd = weather_by_date.get(forced_date)
@@ -1266,16 +1419,112 @@ async def run_critic(
                     }
                 )
             )
+
+        # Resolve per-day overnight base strictly from planned_bases (deterministic fallback spreads nights evenly)
+        is_checkout_only = bool(checkout_str and forced_date >= checkout_str and idx > 0)
+        if is_checkout_only:
+            day_base = prev_base or (planned_bases[-1] if planned_bases else None)
+            stay_action = "check_out"
+        else:
+            cand_base = (d.overnight_base or "").strip()
+            matched_plan_base = next((b for b in planned_bases if _base_matches(b, cand_base)), None) if cand_base else None
+            if matched_plan_base:
+                day_base = matched_plan_base
+            elif len(planned_bases) > 1:
+                overnight_count = max(1, min(num_days_out, plan.duration_days))
+                bucket_idx = min(len(planned_bases) - 1, (idx * len(planned_bases)) // overnight_count)
+                day_base = planned_bases[bucket_idx]
+            else:
+                day_base = planned_bases[0] if planned_bases else None
+
+            if idx == 0:
+                stay_action = "check_in"
+            elif prev_base and day_base and not _base_matches(prev_base, day_base):
+                stay_action = "switch_base"
+            else:
+                stay_action = "stay"
+
+        same_base_as_prev = bool(prev_base and day_base and _base_matches(prev_base, day_base))
+        assigned_stay = _pick_grounded_stay_for_base(
+            d.stay_name if not is_checkout_only else prev_stay_name,
+            day_base or "",
+            clean_stays,
+            prev_stay_name=prev_stay_name,
+            same_base_as_prev=same_base_as_prev or is_checkout_only,
+        )
+        if not is_checkout_only and d.stay_name and (assigned_stay is None or not _base_matches(assigned_stay.name, d.stay_name)):
+            if assigned_stay is None:
+                audit.adjustments.append(f"Day {d.day_number}: no verified stay found for {day_base}; cleared mismatched stay.")
+            else:
+                audit.adjustments.append(f"Day {d.day_number}: rebound overnight stay to {assigned_stay.name} ({day_base}).")
+
+        t_url = normalize_verified_url(d.transit_url) if stay_action == "switch_base" else None
+        if stay_action == "switch_base" and d.transit_url and (not t_url or t_url not in allowed_urls):
+            audit.urls_removed += 1
+            t_url = None
+        t_note = d.transit_from_prev if stay_action == "switch_base" else None
+        if stay_action == "switch_base" and t_note:
+            tr_corpus = corpus_map.get("transit") or ""
+            extracted_t_prices = extract_verified_prices(t_note)
+            if extracted_t_prices and any(not _price_in_source(amt, cur, tr_corpus) for amt, cur in extracted_t_prices):
+                audit.unverified_prices_removed += 1
+                t_note = f"Transfer from {prev_base} to {day_base} (check linked transit sources for live schedules & fares)."
+        if stay_action == "switch_base" and not t_note and prev_base and day_base:
+            t_note = f"Transfer from {prev_base} to {day_base} (check linked transit sources for live schedules & fares)."
+
+        if not is_checkout_only:
+            prev_base = day_base
+            prev_stay_name = assigned_stay.name if assigned_stay else None
+
         clean_days.append(
             d.model_copy(
                 update={
                     "date": forced_date,
                     "rain_alert": rain_alert,
                     "weather_note": weather_note,
+                    "overnight_base": day_base,
+                    "stay_action": stay_action,
+                    "stay_name": assigned_stay.name if assigned_stay else None,
+                    "stay_neighborhood": assigned_stay.neighborhood if assigned_stay else None,
+                    "stay_price_per_night": assigned_stay.price_per_night if assigned_stay else None,
+                    "stay_currency": assigned_stay.price_currency if assigned_stay else None,
+                    "stay_url": assigned_stay.url if assigned_stay else None,
+                    "transit_from_prev": t_note,
+                    "transit_url": t_url,
                     "slots": clean_slots,
                 }
             )
         )
+
+    # Collapse contiguous overnight nights into exact booking blocks & backfill stay check-in/out per day
+    base_blocks = _build_base_blocks(clean_days)
+    block_by_day: Dict[int, Dict[str, Any]] = {}
+    nights_label_by_stay: Dict[str, str] = {}
+    for blk in base_blocks:
+        lbl = f"Night {blk['start_day']}" if blk["start_day"] == blk["end_day"] else f"Nights {blk['start_day']}–{blk['end_day']}"
+        if blk.get("stay_name"):
+            nights_label_by_stay[blk["stay_name"].lower()] = lbl
+        for dn in range(blk["start_day"], blk["end_day"] + 1):
+            block_by_day[dn] = blk
+
+    if base_blocks:
+        patched_days: List[ItineraryDay] = []
+        last_blk = base_blocks[-1]
+        for d in clean_days:
+            blk = block_by_day.get(d.day_number) or (last_blk if d.stay_action == "check_out" else None)
+            patched_days.append(
+                d.model_copy(
+                    update={
+                        "stay_checkin": blk["checkin"] if blk else d.stay_checkin,
+                        "stay_checkout": blk["checkout"] if blk else d.stay_checkout,
+                    }
+                )
+            )
+        clean_days = patched_days
+        clean_stays = [
+            s.model_copy(update={"nights_label": nights_label_by_stay.get(s.name.lower())})
+            for s in clean_stays
+        ]
 
     # 3. Clean citations (strict URL whitelist + add real retrieved URLs if planner omitted them)
     clean_citations: List[SourceCitation] = []
@@ -1377,80 +1626,125 @@ async def run_critic(
     selected_cur: Optional[str] = None
     selected_stay_label = ""
     selected_stay_url: Optional[str] = None
-    if primary_stay:
-        p_cur = (primary_stay.price_currency or target_cur).upper()
-        selected_stay_label = f"{primary_stay.name} × {plan.duration_days} nights"
-        selected_stay_url = primary_stay.url
-        if p_cur == target_cur:
-            selected_nightly = primary_stay.price_per_night
-            selected_cur = target_cur
-        else:
-            conv = stay_conv_map.get(id(primary_stay))
-            if conv is not None:
-                selected_nightly = conv
+    multi_block_handled = False
+
+    # Prefer exact per-hub night sums when 2+ contiguous overnight blocks exist
+    if len(base_blocks) >= 2:
+        priced_blocks = [b for b in base_blocks if _is_num(b.get("stay_price_per_night"))]
+        unpriced_bases = [b["base"] for b in base_blocks if not _is_num(b.get("stay_price_per_night"))]
+        stay_by_name = {s.name.lower(): s for s in clean_stays}
+        if priced_blocks:
+            multi_block_handled = True
+            target_sum = 0.0
+            all_target = True
+            for blk in priced_blocks:
+                b_cur = str(blk.get("stay_currency") or target_cur).upper()
+                b_rate = float(blk["stay_price_per_night"])
+                st_obj = stay_by_name.get(str(blk.get("stay_name") or "").lower())
+                if b_cur != target_cur:
+                    conv = stay_conv_map.get(id(st_obj)) if st_obj else None
+                    if conv is not None:
+                        b_rate = conv
+                        b_cur = target_cur
+                    else:
+                        stays_fx_failed = True
+                        all_target = False
+                b_total = round(b_rate * int(blk["nights"]), 2)
+                if b_cur == target_cur:
+                    target_sum += b_total
+                line_items.append(
+                    BudgetLineItem(
+                        category="stays",
+                        label=f"{blk['base']} · {blk.get('stay_name') or 'Stay'} × {blk['nights']} night(s)",
+                        amount=b_total,
+                        currency=b_cur,
+                        basis="verified_listing",
+                        source_name="Verified stay snippet" if b_cur == target_cur else "Original currency (FX unavailable)",
+                        source_url=blk.get("stay_url"),
+                    )
+                )
+            if all_target and not unpriced_bases:
+                budget.stays_total = round(target_sum, 2)
+            elif unpriced_bases:
+                budget.notes.append(
+                    f"Stay total reflects priced nights only; check live rates for: {', '.join(unpriced_bases)}."
+                )
+
+    if not multi_block_handled:
+        if primary_stay:
+            p_cur = (primary_stay.price_currency or target_cur).upper()
+            selected_stay_label = f"{primary_stay.name} × {plan.duration_days} nights"
+            selected_stay_url = primary_stay.url
+            if p_cur == target_cur:
+                selected_nightly = primary_stay.price_per_night
                 selected_cur = target_cur
             else:
-                selected_nightly = primary_stay.price_per_night
-                selected_cur = p_cur
-                stays_fx_failed = True
-    elif priced_stays:
-        # Convert every stay to target_cur before computing median (never mix EUR + INR raw!)
-        converted_vals: List[float] = []
-        same_cur_vals: List[float] = []
-        for s in priced_stays:
-            s_cur = (s.price_currency or target_cur).upper()
-            if s_cur == target_cur and s.price_per_night is not None:
-                converted_vals.append(s.price_per_night)
-                same_cur_vals.append(s.price_per_night)
-            else:
-                conv = stay_conv_map.get(id(s))
+                conv = stay_conv_map.get(id(primary_stay))
                 if conv is not None:
-                    converted_vals.append(conv)
+                    selected_nightly = conv
+                    selected_cur = target_cur
                 else:
+                    selected_nightly = primary_stay.price_per_night
+                    selected_cur = p_cur
                     stays_fx_failed = True
-        if converted_vals:
-            selected_nightly = float(statistics.median(converted_vals))
-            selected_cur = target_cur
-            selected_stay_label = f"Median verified stay × {plan.duration_days} nights"
-            stays_fx_failed = False
-        elif same_cur_vals:
-            selected_nightly = float(statistics.median(same_cur_vals))
-            selected_cur = target_cur
-            selected_stay_label = f"Median verified stay × {plan.duration_days} nights"
-        else:
-            first = priced_stays[0]
-            selected_nightly = first.price_per_night
-            selected_cur = first.price_currency or target_cur
-            selected_stay_label = f"{first.name} × {plan.duration_days} nights"
-            stays_fx_failed = True
+        elif priced_stays:
+            # Convert every stay to target_cur before computing median (never mix EUR + INR raw!)
+            converted_vals: List[float] = []
+            same_cur_vals: List[float] = []
+            for s in priced_stays:
+                s_cur = (s.price_currency or target_cur).upper()
+                if s_cur == target_cur and s.price_per_night is not None:
+                    converted_vals.append(s.price_per_night)
+                    same_cur_vals.append(s.price_per_night)
+                else:
+                    conv = stay_conv_map.get(id(s))
+                    if conv is not None:
+                        converted_vals.append(conv)
+                    else:
+                        stays_fx_failed = True
+            if converted_vals:
+                selected_nightly = float(statistics.median(converted_vals))
+                selected_cur = target_cur
+                selected_stay_label = f"Median verified stay × {plan.duration_days} nights"
+                stays_fx_failed = False
+            elif same_cur_vals:
+                selected_nightly = float(statistics.median(same_cur_vals))
+                selected_cur = target_cur
+                selected_stay_label = f"Median verified stay × {plan.duration_days} nights"
+            else:
+                first = priced_stays[0]
+                selected_nightly = first.price_per_night
+                selected_cur = first.price_currency or target_cur
+                selected_stay_label = f"{first.name} × {plan.duration_days} nights"
+                stays_fx_failed = True
 
-    if selected_nightly is not None and selected_cur is not None:
-        if selected_cur == target_cur:
-            stays_total = round(selected_nightly * plan.duration_days, 2)
-            budget.stays_total = stays_total
-            line_items.append(
-                BudgetLineItem(
-                    category="stays",
-                    label=selected_stay_label,
-                    amount=stays_total,
-                    currency=target_cur,
-                    basis="verified_listing",
-                    source_name="Verified stay snippet",
-                    source_url=selected_stay_url,
+        if selected_nightly is not None and selected_cur is not None:
+            if selected_cur == target_cur:
+                stays_total = round(selected_nightly * plan.duration_days, 2)
+                budget.stays_total = stays_total
+                line_items.append(
+                    BudgetLineItem(
+                        category="stays",
+                        label=selected_stay_label,
+                        amount=stays_total,
+                        currency=target_cur,
+                        basis="verified_listing",
+                        source_name="Verified stay snippet",
+                        source_url=selected_stay_url,
+                    )
                 )
-            )
-        else:
-            line_items.append(
-                BudgetLineItem(
-                    category="stays",
-                    label=selected_stay_label,
-                    amount=round(selected_nightly * plan.duration_days, 2),
-                    currency=selected_cur,
-                    basis="verified_listing",
-                    source_name="Original currency (FX unavailable)",
-                    source_url=selected_stay_url,
+            else:
+                line_items.append(
+                    BudgetLineItem(
+                        category="stays",
+                        label=selected_stay_label,
+                        amount=round(selected_nightly * plan.duration_days, 2),
+                        currency=selected_cur,
+                        basis="verified_listing",
+                        source_name="Original currency (FX unavailable)",
+                        source_url=selected_stay_url,
+                    )
                 )
-            )
 
     for i, bl in enumerate(valid_sourced):
         amt = bl.amount
@@ -1530,6 +1824,8 @@ async def run_critic(
     finalized = plan.model_copy(
         update={
             "stays": clean_stays,
+            "route_bases": planned_bases,
+            "base_blocks": base_blocks,
             "days": clean_days,
             "budget": budget,
             "citations": clean_citations,

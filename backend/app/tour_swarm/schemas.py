@@ -21,6 +21,7 @@ class TripConstraints(BaseModel):
     pace: Optional[Literal["relaxed", "balanced", "packed"]] = None
     dietary: Optional[str] = Field(default=None, max_length=120)
     constraints_notes: Optional[str] = Field(default=None, max_length=400)
+    route_bases: List[str] = Field(default_factory=list, max_length=4)
 
 
 class ClarificationOption(BaseModel):
@@ -85,6 +86,8 @@ class StayOption(BaseModel):
     amenities: List[str] = Field(default_factory=list)
     is_primary: bool = False
     is_guide_only: bool = False
+    base_location: Optional[str] = None
+    nights_label: Optional[str] = None
 
 
 class ActivitySlot(BaseModel):
@@ -109,6 +112,17 @@ class ItineraryDay(BaseModel):
     theme: str
     weather_note: Optional[str] = None
     rain_alert: bool = False
+    overnight_base: Optional[str] = None
+    stay_action: Optional[Literal["check_in", "stay", "switch_base", "check_out"]] = None
+    stay_name: Optional[str] = None
+    stay_neighborhood: Optional[str] = None
+    stay_price_per_night: Optional[float] = None
+    stay_currency: Optional[str] = None
+    stay_url: Optional[str] = None
+    stay_checkin: Optional[str] = None
+    stay_checkout: Optional[str] = None
+    transit_from_prev: Optional[str] = None
+    transit_url: Optional[str] = None
     slots: List[ActivitySlot] = Field(default_factory=list)
 
 
@@ -175,6 +189,8 @@ class TripPlan(BaseModel):
     weather_days: List[WeatherDay] = Field(default_factory=list)
     stays: List[StayOption] = Field(default_factory=list)
     stays_note: Optional[str] = None
+    route_bases: List[str] = Field(default_factory=list)
+    base_blocks: List[Dict[str, Any]] = Field(default_factory=list)
     days: List[ItineraryDay] = Field(default_factory=list)
     budget: BudgetBreakdown = Field(default_factory=BudgetBreakdown)
     packing_list: List[str] = Field(default_factory=list)

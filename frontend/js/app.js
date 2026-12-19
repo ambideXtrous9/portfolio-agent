@@ -1587,16 +1587,16 @@ const ARCH_DATA = {
         desc: "Disambiguates tricky destinations (e.g., Goa → Panaji, Manali → Himachal, Bali → Denpasar) via canonical map, Open-Meteo (<code>count=10</code>), and Nominatim fallback; prefers WeatherAPI when configured and honestly discloses past dates or trips beyond the 14-day forecast window.",
       },
       {
-        title: "3. Stays Specialist (Airbnb + Hotels)",
-        desc: "Uses Airbnb MCP locally when <code>npx</code> is available (skipped cleanly on Vercel serverless) and runs dual domain-targeted Tavily searches for <strong>Airbnb</strong> and <strong>Hotel / OTA</strong> pages, falling back to Wikivoyage guide-only notes rather than inventing listings.",
+        title: "3. Stays Specialist (Multi-Base Airbnb + Hotels)",
+        desc: "Detects multi-city/regional overnight hubs (e.g., Zurich → Interlaken → Lucerne or North Goa → South Goa) and runs concurrent domain-targeted <strong>Airbnb</strong> and <strong>Hotel / OTA</strong> searches per hub (or Airbnb MCP locally when <code>npx</code> is available), falling back to Wikivoyage guide-only notes.",
       },
       {
         title: "4. Experiences & Dining Specialist",
         desc: "Runs concurrent Tavily attraction and dining searches with dietary/interest steering (spam domains excluded), falling back to Wikivoyage/Wikipedia extracts when search is unavailable.",
       },
       {
-        title: "5. Transit & Sourced Cost Guide",
-        desc: "Collects real transport tips and verbatim daily cost mentions (word-boundary regexes, package rejection, nearest-price binding) plus concurrent Frankfurter ECB FX conversion under a 4s cap — never LLM-invented budget numbers.",
+        title: "5. Transit Legs & Sourced Cost Guide",
+        desc: "Fetches inter-base transfer routes (train/bus/travel time between overnight hubs) plus verbatim daily cost mentions and concurrent Frankfurter ECB FX conversion under a 4s cap — never LLM-invented budget numbers.",
       },
       {
         title: "6. Fail-Closed Synthesis Planner",
@@ -1604,7 +1604,7 @@ const ARCH_DATA = {
       },
       {
         title: "7. Deterministic Critic & Neon Checkpointer",
-        desc: "Enforces strict HTTPS URL allowlisting, per-source stay URL rebinding, verbatim <code>(amount, currency)</code> and rating/review matching, slot grounding, sequential trip dates, clean indoor rain swaps, and Markdown/DOMPurify hardening — persisting thread snapshots in <code>AsyncPostgresSaver</code> with uniform <code>404</code> ownership checks.",
+        desc: "Enforces HTTPS URL allowlisting, per-source stay URL rebinding, strict per-day base stay assignment (never puts City A's hotel on City B's night), multi-block night budget sums, verbatim <code>(amount, currency)</code>/rating matching, clean indoor rain swaps, and Markdown/DOMPurify hardening — persisting thread snapshots in <code>AsyncPostgresSaver</code> with uniform <code>404</code> ownership checks.",
       },
     ],
   },

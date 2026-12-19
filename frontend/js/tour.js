@@ -64,11 +64,18 @@ function detectStayPlatform(url) {
   return null;
 }
 
-function buildLiveStaySearchLinks(plan) {
-  const dest = String(plan?.destination || "").trim();
+function baseNamesMatch(a, b) {
+  if (!a || !b) return false;
+  const al = String(a).trim().toLowerCase();
+  const bl = String(b).trim().toLowerCase();
+  return al === bl || al.includes(bl) || bl.includes(al);
+}
+
+function buildLiveStaySearchLinks(plan, overrideBase = "", overrideCheckin = "", overrideCheckout = "") {
+  const dest = String(overrideBase || plan?.destination || "").trim();
   if (!dest) return [];
-  const ci = String(plan?.checkin || "").trim();
-  const co = String(plan?.checkout || "").trim();
+  const ci = String(overrideCheckin || plan?.checkin || "").trim();
+  const co = String(overrideCheckout || plan?.checkout || "").trim();
   const adults = Math.max(1, Number(plan?.adults) || 2);
   const children = Math.max(0, Number(plan?.children) || 0);
 
@@ -87,9 +94,11 @@ function buildLiveStaySearchLinks(plan) {
   if (children > 0) bkParams.set("group_children", String(children));
   const bookingUrl = `https://www.booking.com/searchresults.html?${bkParams.toString()}`;
 
+  const dateTag = ci && co ? ` (${ci.slice(5)}→${co.slice(5)})` : "";
+  const cityTag = overrideBase ? ` in ${overrideBase}` : "";
   return [
-    { label: "Search Airbnb dates ↗", url: airbnbUrl, cls: "tour-cite-link tour-platform-airbnb" },
-    { label: "Search Booking.com ↗", url: bookingUrl, cls: "tour-cite-link tour-platform-hotel" },
+    { label: `Search Airbnb${cityTag}${dateTag} ↗`, url: airbnbUrl, cls: "tour-cite-link tour-platform-airbnb" },
+    { label: `Search Booking.com${cityTag} ↗`, url: bookingUrl, cls: "tour-cite-link tour-platform-hotel" },
   ];
 }
 
@@ -113,6 +122,7 @@ export function initTourAgent() {
   let lastSubmittedQuery = "";
   let lastSubmittedConstraints = null;
   let currentPhase = "empty";
+  let historyLoadSeq = 0;
 
   function setButtonsDisabled(disabled) {
     if (heroSendBtn) heroSendBtn.disabled = disabled;
@@ -663,72 +673,133 @@ export function initTourAgent() {
     }
     dash.appendChild(wCard);
 
-    // 3. Stays Cards Grid (Airbnb + Hotels + Live Search Deep Links)
+    // 3. Stays Cards Grid (grouped by overnight base hub when multi-city!)
     const sCard = document.createElement("div");
     sCard.className = "tour-section-card";
     sCard.innerHTML = `<div class="tour-section-title"><span>🏡 Verified Stays &amp; Neighborhoods</span></div>`;
     const stayCitations = (plan.citations || []).filter((c) => c && (c.source_type === "stay" || detectStayPlatform(c.url)));
+    const baseBlocks = Array.isArray(plan.base_blocks) ? plan.base_blocks : [];
+    const isMultiBase = baseBlocks.length >= 2;
     const liveSearchLinks = buildLiveStaySearchLinks(plan);
 
-    if (Array.isArray(plan.stays) && plan.stays.length > 0) {
+    const renderStayCard = (st) => {
+      const item = document.createElement("div");
+      item.className = "tour-stay-card" + (st.is_primary ? " is-primary" : "");
+      const nameEl = document.createElement("div");
+      nameEl.className = "tour-stay-name";
+      nameEl.textContent = st.name;
+      item.appendChild(nameEl);
+
+      const badgeRow = document.createElement("div");
+      badgeRow.className = "tour-chip-row";
+      const plat = detectStayPlatform(st.url);
+      if (plat) {
+        const pb = document.createElement("span");
+        pb.className = `tour-badge ${plat.cls}`;
+        pb.textContent = plat.label;
+        badgeRow.appendChild(pb);
+      }
+      if (st.nights_label) {
+        const nb = document.createElement("span");
+        nb.className = "tour-badge tour-badge-ok";
+        nb.textContent = st.nights_label;
+        badgeRow.appendChild(nb);
+      } else if (st.is_primary) {
+        const b = document.createElement("span");
+        b.className = "tour-badge tour-badge-ok";
+        b.textContent = "Top Match";
+        badgeRow.appendChild(b);
+      }
+      if (st.base_location && !isMultiBase) {
+        const bb = document.createElement("span");
+        bb.className = "tour-badge tour-badge-neutral";
+        bb.textContent = st.base_location;
+        badgeRow.appendChild(bb);
+      }
+      if (st.is_guide_only) {
+        const b = document.createElement("span");
+        b.className = "tour-badge tour-badge-warn";
+        b.textContent = "Guide Only";
+        badgeRow.appendChild(b);
+      }
+      const priceBadge = document.createElement("span");
+      priceBadge.className = "tour-badge tour-badge-neutral";
+      priceBadge.textContent = st.price_per_night != null
+        ? `${st.price_currency || plan.currency} ${Number(st.price_per_night).toLocaleString()}/night`
+        : "Check live rate";
+      badgeRow.appendChild(priceBadge);
+      if (st.rating != null) {
+        const rb = document.createElement("span");
+        rb.className = "tour-badge tour-badge-neutral";
+        rb.textContent = `⭐ ${st.rating}`;
+        badgeRow.appendChild(rb);
+      }
+      item.appendChild(badgeRow);
+
+      if (st.neighborhood || st.description) {
+        const desc = document.createElement("div");
+        desc.style.color = "var(--sand-700)";
+        desc.style.lineHeight = "1.4";
+        desc.textContent = [st.neighborhood, st.description].filter(Boolean).join(" — ");
+        item.appendChild(desc);
+      }
+      const linkLabel = plat ? `View on ${plat.label} ↗` : "Open verified source ↗";
+      const link = makeLinkEl(linkLabel, st.url);
+      if (link) item.appendChild(link);
+      return item;
+    };
+
+    if (isMultiBase) {
+      baseBlocks.forEach((blk) => {
+        const grp = document.createElement("div");
+        grp.className = "tour-base-group";
+        const gHead = document.createElement("div");
+        gHead.className = "tour-base-group-head";
+        const nightTxt = blk.start_day === blk.end_day ? `Night ${blk.start_day}` : `Nights ${blk.start_day}–${blk.end_day}`;
+        gHead.innerHTML = `<strong>${escapeHtml(blk.base)}</strong><span class="tour-badge tour-badge-neutral">${escapeHtml(nightTxt)} · ${escapeHtml(blk.nights)}n (${escapeHtml(blk.checkin)} → ${escapeHtml(blk.checkout)})</span>`;
+        grp.appendChild(gHead);
+
+        const matchingStays = (plan.stays || []).filter((s) => baseNamesMatch(s.base_location, blk.base));
+        if (matchingStays.length > 0) {
+          const sGrid = document.createElement("div");
+          sGrid.className = "tour-stays-grid";
+          matchingStays.forEach((st) => sGrid.appendChild(renderStayCard(st)));
+          grp.appendChild(sGrid);
+        } else {
+          const note = document.createElement("div");
+          note.style.fontSize = "0.82rem";
+          note.style.color = "var(--sand-600)";
+          note.textContent = `No individual listing returned for ${blk.base} — check live rates for these exact dates below:`;
+          grp.appendChild(note);
+        }
+        const hubSearch = buildLiveStaySearchLinks(plan, blk.base, blk.checkin, blk.checkout);
+        const sBar = document.createElement("div");
+        sBar.className = "tour-stay-search-bar";
+        hubSearch.forEach((sl) => {
+          const lnk = makeLinkEl(sl.label, sl.url, sl.cls);
+          if (lnk) sBar.appendChild(lnk);
+        });
+        grp.appendChild(sBar);
+        sCard.appendChild(grp);
+      });
+    } else if (Array.isArray(plan.stays) && plan.stays.length > 0) {
       const sGrid = document.createElement("div");
       sGrid.className = "tour-stays-grid";
-      plan.stays.forEach((st) => {
-        const item = document.createElement("div");
-        item.className = "tour-stay-card" + (st.is_primary ? " is-primary" : "");
-        const nameEl = document.createElement("div");
-        nameEl.className = "tour-stay-name";
-        nameEl.textContent = st.name;
-        item.appendChild(nameEl);
-
-        const badgeRow = document.createElement("div");
-        badgeRow.className = "tour-chip-row";
-        const plat = detectStayPlatform(st.url);
-        if (plat) {
-          const pb = document.createElement("span");
-          pb.className = `tour-badge ${plat.cls}`;
-          pb.textContent = plat.label;
-          badgeRow.appendChild(pb);
-        }
-        if (st.is_primary) {
-          const b = document.createElement("span");
-          b.className = "tour-badge tour-badge-ok";
-          b.textContent = "Top Match";
-          badgeRow.appendChild(b);
-        }
-        if (st.is_guide_only) {
-          const b = document.createElement("span");
-          b.className = "tour-badge tour-badge-warn";
-          b.textContent = "Guide Only";
-          badgeRow.appendChild(b);
-        }
-        const priceBadge = document.createElement("span");
-        priceBadge.className = "tour-badge tour-badge-neutral";
-        priceBadge.textContent = st.price_per_night != null
-          ? `${st.price_currency || plan.currency} ${Number(st.price_per_night).toLocaleString()}/night`
-          : "Check live rate";
-        badgeRow.appendChild(priceBadge);
-        if (st.rating != null) {
-          const rb = document.createElement("span");
-          rb.className = "tour-badge tour-badge-neutral";
-          rb.textContent = `⭐ ${st.rating}`;
-          badgeRow.appendChild(rb);
-        }
-        item.appendChild(badgeRow);
-
-        if (st.neighborhood || st.description) {
-          const desc = document.createElement("div");
-          desc.style.color = "var(--sand-700)";
-          desc.style.lineHeight = "1.4";
-          desc.textContent = [st.neighborhood, st.description].filter(Boolean).join(" — ");
-          item.appendChild(desc);
-        }
-        const linkLabel = plat ? `View on ${plat.label} ↗` : "Open verified source ↗";
-        const link = makeLinkEl(linkLabel, st.url);
-        if (link) item.appendChild(link);
-        sGrid.appendChild(item);
-      });
+      plan.stays.forEach((st) => sGrid.appendChild(renderStayCard(st)));
       sCard.appendChild(sGrid);
+      if (liveSearchLinks.length > 0) {
+        const sBar = document.createElement("div");
+        sBar.className = "tour-stay-search-bar";
+        const lbl = document.createElement("span");
+        lbl.className = "tour-stay-search-label";
+        lbl.textContent = "Live date search:";
+        sBar.appendChild(lbl);
+        liveSearchLinks.forEach((sl) => {
+          const lnk = makeLinkEl(sl.label, sl.url, sl.cls);
+          if (lnk) sBar.appendChild(lnk);
+        });
+        sCard.appendChild(sBar);
+      }
     } else if (stayCitations.length > 0) {
       const hint = document.createElement("div");
       hint.style.fontSize = "0.82rem";
@@ -751,13 +822,9 @@ export function initTourAgent() {
       empty.textContent = "No individual stay listings returned by search — use the live Airbnb & Booking.com links below for real-time rates.";
       sCard.appendChild(empty);
     }
-    if (liveSearchLinks.length > 0) {
+    if (!isMultiBase && !(Array.isArray(plan.stays) && plan.stays.length > 0) && liveSearchLinks.length > 0) {
       const sBar = document.createElement("div");
       sBar.className = "tour-stay-search-bar";
-      const lbl = document.createElement("span");
-      lbl.className = "tour-stay-search-label";
-      lbl.textContent = "Live date search:";
-      sBar.appendChild(lbl);
       liveSearchLinks.forEach((sl) => {
         const lnk = makeLinkEl(sl.label, sl.url, sl.cls);
         if (lnk) sBar.appendChild(lnk);
@@ -829,7 +896,7 @@ export function initTourAgent() {
     }
     dash.appendChild(bCard);
 
-    // 5. Tabbed Day-by-Day Timeline
+    // 5. Tabbed Day-by-Day Timeline (with Route Strip + Per-Day Hub Stay & Transit!)
     if (Array.isArray(plan.days) && plan.days.length > 0) {
       const dCard = document.createElement("div");
       dCard.className = "tour-section-card";
@@ -839,88 +906,152 @@ export function initTourAgent() {
       tabs.className = "tour-day-tabs";
       const panelHost = document.createElement("div");
 
-      const primaryStay = Array.isArray(plan.stays) && plan.stays.length > 0
-        ? (plan.stays.find((s) => s.is_primary) || plan.stays[0])
-        : null;
-      const altStays = Array.isArray(plan.stays)
-        ? plan.stays.filter((s) => s !== primaryStay && s.url).slice(0, 3)
-        : [];
+      // Clickable route strip showing every overnight base block across the trip
+      if (isMultiBase) {
+        const rStrip = document.createElement("div");
+        rStrip.className = "tour-route-strip";
+        baseBlocks.forEach((blk, bIdx) => {
+          if (bIdx > 0) {
+            const arr = document.createElement("span");
+            arr.className = "tour-route-arrow";
+            arr.textContent = "→";
+            rStrip.appendChild(arr);
+          }
+          const pill = document.createElement("button");
+          pill.type = "button";
+          pill.className = "tour-route-pill";
+          const nLbl = blk.start_day === blk.end_day ? `D${blk.start_day}` : `D${blk.start_day}–${blk.end_day}`;
+          pill.textContent = `${blk.base} · ${blk.nights}n (${nLbl})`;
+          pill.addEventListener("click", () => {
+            const targetIdx = plan.days.findIndex((x) => x.day_number === blk.start_day);
+            if (targetIdx >= 0) tabs.children[targetIdx]?.click();
+          });
+          rStrip.appendChild(pill);
+        });
+        dCard.appendChild(rStrip);
+      }
+
+      const actionLabelMap = {
+        check_in: "Check-in & Stay",
+        stay: "Overnight Stay",
+        switch_base: "Move & Check-in",
+        check_out: "Check-out",
+      };
 
       const renderDay = (day, dayIdx) => {
         panelHost.innerHTML = "";
+        const dayBase = day.overnight_base || plan.destination || "";
         const head = document.createElement("div");
         head.style.marginBottom = "10px";
         head.style.fontSize = "0.88rem";
         head.style.color = "var(--sand-800)";
-        head.innerHTML = `<strong>Day ${escapeHtml(day.day_number)} (${escapeHtml(day.date)}) — ${escapeHtml(day.theme)}</strong>${day.weather_note ? ` <span class="tour-badge ${day.rain_alert ? "tour-badge-warn" : "tour-badge-neutral"}">${escapeHtml(day.weather_note)}</span>` : ""}`;
+        head.innerHTML = `<strong>Day ${escapeHtml(day.day_number)} (${escapeHtml(day.date)}) — ${escapeHtml(day.theme)}</strong>` +
+          (day.overnight_base ? ` <span class="tour-badge tour-badge-ok">Base: ${escapeHtml(day.overnight_base)}</span>` : "") +
+          (day.weather_note ? ` <span class="tour-badge ${day.rain_alert ? "tour-badge-warn" : "tour-badge-neutral"}">${escapeHtml(day.weather_note)}</span>` : "");
         panelHost.appendChild(head);
 
-        // Stay / Hotel / Airbnb base banner inside every day of the itinerary
+        // Inter-base transit banner when switching overnight city/region
+        if (day.stay_action === "switch_base" && day.transit_from_prev) {
+          const prevDay = dayIdx > 0 ? plan.days[dayIdx - 1] : null;
+          const tBox = document.createElement("div");
+          tBox.className = "tour-transit-banner";
+          const tLbl = document.createElement("div");
+          tLbl.className = "tour-slot-period";
+          tLbl.textContent = "Base Transfer";
+          const tBody = document.createElement("div");
+          const tHead = document.createElement("div");
+          tHead.style.fontWeight = "700";
+          tHead.style.color = "var(--sand-900)";
+          tHead.textContent = prevDay?.overnight_base ? `${prevDay.overnight_base} → ${dayBase}` : `Move to ${dayBase}`;
+          const tDesc = document.createElement("div");
+          tDesc.style.color = "var(--sand-700)";
+          tDesc.style.marginTop = "2px";
+          tDesc.textContent = day.transit_from_prev;
+          tBody.append(tHead, tDesc);
+          const tLink = makeLinkEl("Transit source ↗", day.transit_url);
+          if (tLink) {
+            tLink.style.marginTop = "5px";
+            tBody.appendChild(tLink);
+          }
+          tBox.append(tLbl, tBody);
+          panelHost.appendChild(tBox);
+        }
+
+        // Per-day Stay / Hotel / Airbnb banner scoped STRICTLY to this night's base & dates
         const stayBanner = document.createElement("div");
         stayBanner.className = "tour-day-stay-banner";
-        const isLastDay = plan.days.length > 1 && dayIdx === plan.days.length - 1;
-        const stayPeriodLabel = isLastDay ? "Check-out" : (dayIdx === 0 ? "Check-in & Stay" : "Overnight Stay");
+        const stayPeriodLabel = actionLabelMap[day.stay_action] || (dayIdx === 0 ? "Check-in & Stay" : "Overnight Stay");
         const stayLbl = document.createElement("div");
         stayLbl.className = "tour-slot-period";
         stayLbl.textContent = stayPeriodLabel;
 
         const stayBody = document.createElement("div");
         stayBody.className = "tour-day-stay-body";
-        if (primaryStay) {
+
+        const hubSearchLinks = buildLiveStaySearchLinks(
+          plan,
+          day.overnight_base || "",
+          day.stay_checkin || day.date,
+          day.stay_checkout || plan.checkout
+        );
+        const dayAltStays = (plan.stays || []).filter(
+          (s) => s.url && s.name !== day.stay_name && (!day.overnight_base || baseNamesMatch(s.base_location, day.overnight_base))
+        ).slice(0, 2);
+
+        if (day.stay_name) {
           const titleRow = document.createElement("div");
           titleRow.className = "tour-chip-row";
           const stName = document.createElement("strong");
           stName.style.color = "var(--sand-900)";
-          stName.textContent = primaryStay.name;
+          stName.textContent = day.stay_name;
           titleRow.appendChild(stName);
-          const plat = detectStayPlatform(primaryStay.url);
+          const plat = detectStayPlatform(day.stay_url);
           if (plat) {
             const pb = document.createElement("span");
             pb.className = `tour-badge ${plat.cls}`;
             pb.textContent = plat.label;
             titleRow.appendChild(pb);
           }
-          const priceTxt = primaryStay.price_per_night != null
-            ? `${primaryStay.price_currency || plan.currency} ${Number(primaryStay.price_per_night).toLocaleString()}/night`
-            : "Check live rate";
           const pBadge = document.createElement("span");
           pBadge.className = "tour-badge tour-badge-neutral";
-          pBadge.textContent = priceTxt;
+          pBadge.textContent = day.stay_price_per_night != null
+            ? `${day.stay_currency || plan.currency} ${Number(day.stay_price_per_night).toLocaleString()}/night`
+            : "Check live rate";
           titleRow.appendChild(pBadge);
           stayBody.appendChild(titleRow);
 
           const linkRow = document.createElement("div");
           linkRow.className = "tour-citations";
           linkRow.style.marginTop = "6px";
-          const mainLink = makeLinkEl(plat ? `View on ${plat.label} ↗` : "Open stay source ↗", primaryStay.url);
+          const mainLink = makeLinkEl(plat ? `View on ${plat.label} ↗` : "Open stay source ↗", day.stay_url);
           if (mainLink) linkRow.appendChild(mainLink);
-          altStays.forEach((alt) => {
+          dayAltStays.forEach((alt) => {
             const aPlat = detectStayPlatform(alt.url);
             const aLnk = makeLinkEl(`Alt: ${aPlat ? aPlat.label + " · " : ""}${alt.name} ↗`, alt.url);
             if (aLnk) linkRow.appendChild(aLnk);
           });
-          liveSearchLinks.forEach((sl) => {
-            const lnk = makeLinkEl(sl.label, sl.url, sl.cls);
-            if (lnk) linkRow.appendChild(lnk);
-          });
+          if (day.stay_action !== "check_out") {
+            hubSearchLinks.forEach((sl) => {
+              const lnk = makeLinkEl(sl.label, sl.url, sl.cls);
+              if (lnk) linkRow.appendChild(lnk);
+            });
+          }
           stayBody.appendChild(linkRow);
         } else {
           const fallbackTxt = document.createElement("div");
           fallbackTxt.style.fontSize = "0.82rem";
           fallbackTxt.style.color = "var(--sand-700)";
-          fallbackTxt.textContent = stayCitations.length > 0
-            ? "Pick a verified Airbnb or hotel option for this night:"
-            : `Browse live Airbnb & hotel rates for ${plan.destination}:`;
+          fallbackTxt.textContent = `No verified stay matched for ${dayBase} yet — check live Airbnb & hotel rates for this base:`;
           stayBody.appendChild(fallbackTxt);
           const linkRow = document.createElement("div");
           linkRow.className = "tour-citations";
           linkRow.style.marginTop = "6px";
-          stayCitations.slice(0, 3).forEach((sc) => {
-            const sPlat = detectStayPlatform(sc.url);
-            const lnk = makeLinkEl(`${sPlat ? sPlat.label + " · " : ""}${sc.title} ↗`, sc.url, `tour-cite-link${sPlat ? " " + sPlat.cls : ""}`);
-            if (lnk) linkRow.appendChild(lnk);
+          dayAltStays.forEach((alt) => {
+            const aPlat = detectStayPlatform(alt.url);
+            const aLnk = makeLinkEl(`${aPlat ? aPlat.label + " · " : ""}${alt.name} ↗`, alt.url);
+            if (aLnk) linkRow.appendChild(aLnk);
           });
-          liveSearchLinks.forEach((sl) => {
+          hubSearchLinks.forEach((sl) => {
             const lnk = makeLinkEl(sl.label, sl.url, sl.cls);
             if (lnk) linkRow.appendChild(lnk);
           });
@@ -997,7 +1128,8 @@ export function initTourAgent() {
         const b = document.createElement("button");
         b.type = "button";
         b.className = "tour-chip-btn" + (idx === 0 ? " is-selected" : "");
-        b.textContent = `Day ${day.day_number}${day.rain_alert ? " 🌧" : ""}`;
+        const moveMark = day.stay_action === "switch_base" ? " ⇄" : "";
+        b.textContent = `Day ${day.day_number}${moveMark}${day.rain_alert ? " 🌧" : ""}`;
         b.addEventListener("click", () => {
           tabs.querySelectorAll(".tour-chip-btn").forEach((x) => x.classList.remove("is-selected"));
           b.classList.add("is-selected");
@@ -1158,6 +1290,8 @@ export function initTourAgent() {
   }
 
   async function loadThreadHistory() {
+    const mySeq = ++historyLoadSeq;
+    const requestedThreadId = currentThreadId;
     if (!getAuthToken()) {
       currentPhase = "empty";
       setHeroState(true);
@@ -1165,9 +1299,11 @@ export function initTourAgent() {
     }
     try {
       const [res, snap] = await Promise.all([
-        apiGetChatHistory(currentThreadId).catch(() => null),
-        apiGetTourThreadState(currentThreadId),
+        apiGetChatHistory(requestedThreadId).catch(() => null),
+        apiGetTourThreadState(requestedThreadId),
       ]);
+      // Ignore stale history response if user started a chat, switched thread, or sent a query meanwhile
+      if (mySeq !== historyLoadSeq || requestedThreadId !== currentThreadId) return;
       const hasMsgs = Boolean(res && Array.isArray(res.messages) && res.messages.length > 0);
       const hasSnap = Boolean(snap && snap.phase && snap.phase !== "empty");
 
@@ -1209,6 +1345,7 @@ export function initTourAgent() {
         setHeroState(true);
       }
     } catch (e) {
+      if (mySeq !== historyLoadSeq || requestedThreadId !== currentThreadId) return;
       console.warn("Could not load Tour chat history:", e);
       currentPhase = "empty";
       setHeroState(true);
@@ -1218,6 +1355,7 @@ export function initTourAgent() {
   loadThreadHistory();
 
   function startNewChat() {
+    historyLoadSeq++;
     stopActiveStream();
     currentThreadId = "tour-" + Math.random().toString(36).substring(2, 9);
     localStorage.setItem("portfolio_tour_thread_id", currentThreadId);
@@ -1296,6 +1434,7 @@ export function initTourAgent() {
 
     if (heroInput) heroInput.value = "";
     if (bottomInput) bottomInput.value = "";
+    historyLoadSeq++;
     stopActiveStream();
     setButtonsDisabled(true);
     setHeroState(false);
