@@ -103,10 +103,10 @@ class YahooFundamentalsFetcher:
                     if prev_q > 0 and latest_q > prev_q:
                         q_jump = round(((latest_q - prev_q) / prev_q) * 100, 1)
 
-            # Normalize debt to equity (Yahoo can report as ratio e.g. 1.25 or percentage 125)
+            # Yahoo Finance always reports debtToEquity as a percentage (e.g. 2.784 -> 0.03)
             norm_de = None
             if de is not None:
-                norm_de = round(float(de) / 100, 2) if de > 5 else round(float(de), 2)
+                norm_de = round(float(de) / 100.0, 2)
 
             pe_val = round(float(pe), 2) if pe is not None else None
             cr_val = round(float(cr), 2) if cr is not None else None
@@ -124,7 +124,7 @@ class YahooFundamentalsFetcher:
                 "Net Margin": net_m_val is not None and net_m_val >= 0.12,
                 "P/E (TTM)": pe_val is not None and 0 < pe_val <= 25,
                 "PEG Ratio": peg_val is not None and 0 < peg_val <= 1.0,
-                "Debt/Equity": norm_de is not None and norm_de <= 0.5,
+                "Debt/Equity": norm_de is not None and 0 <= norm_de <= 0.5,
                 "ROE": roe_val is not None and roe_val >= 0.15,
                 "Current Ratio": cr_val is not None and cr_val >= 1.5,
             }
@@ -158,11 +158,12 @@ def run():
     nifty = pd.read_csv(NIFTY_CSV)
     micro = pd.read_csv(MICRO_CSV)
     all_symbols = list(dict.fromkeys(
-        [s + ".NS" for s in nifty["Symbol"].dropna().tolist()] +
-        [s + ".NS" for s in micro["Symbol"].dropna().tolist()]
+        [s + ".NS" for s in nifty["Symbol"].dropna().tolist() if not str(s).upper().startswith("DUMMY")] +
+        [s + ".NS" for s in micro["Symbol"].dropna().tolist() if not str(s).upper().startswith("DUMMY")]
     ))
     print(f"Total target symbols: {len(all_symbols)}")
 
+    force_refresh = "--force" in sys.argv
     cache = {}
     if os.path.exists(CACHE_FILE):
         try:
@@ -171,7 +172,10 @@ def run():
         except Exception:
             cache = {}
 
-    to_fetch = [s for s in all_symbols if s not in cache or cache[s].get("multibagger_green_count") is None]
+    if force_refresh:
+        to_fetch = list(all_symbols)
+    else:
+        to_fetch = [s for s in all_symbols if s not in cache or cache[s].get("multibagger_green_count") is None]
     print(f"Symbols already having valid data: {len(all_symbols) - len(to_fetch)}, to fetch: {len(to_fetch)}")
 
     if not to_fetch:
