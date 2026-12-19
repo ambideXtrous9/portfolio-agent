@@ -680,7 +680,7 @@ def _compact_evidence_for_planner(
         "weather_days": weather_days,
         "stays_note": stays_ev.get("note", ""),
         "stays_is_guide_only": bool(stays_ev.get("is_guide_only")),
-        "stays_evidence": (stays_ev.get("items") or [])[:6],
+        "stays_evidence": (stays_ev.get("items") or [])[:8],
         "attractions_evidence": (exp_ev.get("attractions") or [])[:5],
         "dining_evidence": (exp_ev.get("dining") or [])[:4],
         "transit_evidence": (tr_ev.get("transit") or [])[:4],
@@ -992,8 +992,8 @@ def _name_grounded_in_corpus(name: str, corpus_lower: str) -> bool:
     return matched >= needed
 
 
-def _find_matching_stay_snippet(stay: StayOption, stay_items: List[Dict[str, Any]]) -> str:
-    """Binds a stay strictly to its own evidence item snippet (prevents cross-hotel price borrowing)."""
+def _find_matching_stay_snippet(stay: StayOption, stay_items: List[Dict[str, Any]]) -> Tuple[str, Optional[str]]:
+    """Binds a stay strictly to its own evidence item snippet and canonical URL (prevents cross-source mismatch)."""
     stay_url = normalize_verified_url(stay.url)
     for item in stay_items:
         if not isinstance(item, dict):
@@ -1002,20 +1002,22 @@ def _find_matching_stay_snippet(stay: StayOption, stay_items: List[Dict[str, Any
             raw_txt = str(item.get("raw") or "")
             idx = raw_txt.lower().find(stay.name.strip().lower())
             if idx != -1:
-                return raw_txt[max(0, idx - 80) : idx + 320]
+                window = raw_txt[max(0, idx - 80) : idx + 320]
+                return window, stay_url
             continue
         item_url = normalize_verified_url(item.get("url"))
         combined = f"{item.get('title', '')} — {item.get('snippet', '')}"
         if stay_url and item_url and stay_url == item_url:
             if _name_grounded_in_corpus(stay.name, combined.lower()):
-                return combined
+                return combined, item_url
     for item in stay_items:
         if not isinstance(item, dict) or "raw" in item:
             continue
+        item_url = normalize_verified_url(item.get("url"))
         combined = f"{item.get('title', '')} — {item.get('snippet', '')}"
         if _name_grounded_in_corpus(stay.name, combined.lower()):
-            return combined
-    return ""
+            return combined, item_url
+    return "", None
 
 
 def _find_matching_slot_snippet(title: str, slot_url: Optional[str], exp_transit_items: List[Dict[str, Any]]) -> str:
@@ -1084,9 +1086,15 @@ def render_plan_markdown(plan: TripPlan, audit: CriticAudit) -> str:
             lines.append(f"\n*{_md_escape_text(plan.stays_note)}*")
         lines.append("")
     if plan.days:
+        primary_stay = next((s for s in plan.stays if s.is_primary), plan.stays[0] if plan.stays else None)
         lines.append("### Day-by-Day Itinerary")
-        for d in plan.days:
+        for idx_d, d in enumerate(plan.days):
             lines.append(f"#### Day {d.day_number} ({d.date}) — {_md_escape_text(d.theme)}")
+            if primary_stay:
+                label = "Check-out" if idx_d == len(plan.days) - 1 and len(plan.days) > 1 else ("Check-in / Stay" if idx_d == 0 else "Overnight Stay")
+                p_txt = f" ({primary_stay.price_currency or plan.currency} {primary_stay.price_per_night:,.0f}/night)" if primary_stay.price_per_night else ""
+                lnk = f" ([listing]({_md_safe_url(primary_stay.url)}))" if primary_stay.url else ""
+                lines.append(f"- **{label}:** {_md_escape_text(primary_stay.name)}{p_txt}{lnk}")
             for sl in d.slots:
                 tag = " *(swapped indoors for rain)*" if sl.rain_swapped else (" *(rain warning)*" if sl.rain_warning else "")
                 link = f" ([source]({_md_safe_url(sl.url)}))" if sl.url else ""
@@ -1151,7 +1159,14 @@ async def run_critic(
         if s.url and (not url or url not in allowed_urls):
             audit.urls_removed += 1
             url = None
-        stay_snippet = _find_matching_stay_snippet(s, stays_items)
+        stay_snippet, matched_stay_url = _find_matching_stay_snippet(s, stays_items)
+        # Rebind stay URL to the exact source snippet that mentions this stay (fixes cross-article URL bugs).
+        if matched_stay_url and matched_stay_url in allowed_urls:
+            if url and url != matched_stay_url:
+                audit.adjustments.append(f"Rebound stay URL for {s.name} to its matching source.")
+            url = matched_stay_url
+        elif url and not stay_snippet:
+            url = None
         price = s.price_per_night
         price_cur = (s.price_currency or plan.currency or "").upper().strip()
         if price is not None and not _price_in_source(price, price_cur, stay_snippet):
@@ -1275,6 +1290,15 @@ async def run_critic(
             clean_citations.append(c.model_copy(update={"url": cu}))
     if not clean_citations:
         clean_citations = _collect_partial_sources(evidence)
+    # Guarantee verified Airbnb/hotel links survive even when stay card extraction drops a blog-titled item
+    for item in stays_items[:6]:
+        if not isinstance(item, dict):
+            continue
+        su = normalize_verified_url(item.get("url"))
+        stitle = str(item.get("title") or "").strip()
+        if su and stitle and su in allowed_urls and su not in seen_cites:
+            seen_cites.add(su)
+            clean_citations.append(SourceCitation(title=stitle[:120], url=su, source_type="stay"))
 
     # Fail-closed Gate 3: post-audit zero verified content
     total_slots = sum(len(d.slots) for d in clean_days)
