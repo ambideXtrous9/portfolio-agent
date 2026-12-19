@@ -798,6 +798,87 @@ def _interleave_stay_results(airbnb_res: List[Dict[str, str]], hotel_res: List[D
     return merged[:8]
 
 
+_REGION_DEFAULT_BASES: Dict[str, List[str]] = {
+    "switzerland": ["Zurich", "Interlaken", "Lucerne"],
+    "kerala": ["Kochi", "Munnar", "Alleppey"],
+    "rajasthan": ["Jaipur", "Udaipur", "Jodhpur"],
+    "japan": ["Tokyo", "Kyoto", "Osaka"],
+    "italy": ["Rome", "Florence", "Venice"],
+    "france": ["Paris", "Nice"],
+    "spain": ["Madrid", "Barcelona"],
+    "himachal": ["Shimla", "Manali"],
+    "himachal pradesh": ["Shimla", "Manali"],
+    "kashmir": ["Srinagar", "Gulmarg", "Pahalgam"],
+    "ladakh": ["Leh", "Nubra Valley", "Pangong"],
+    "sikkim": ["Gangtok", "Lachung"],
+    "meghalaya": ["Shillong", "Cherrapunji"],
+    "uttarakhand": ["Rishikesh", "Nainital"],
+    "thailand": ["Bangkok", "Phuket"],
+    "vietnam": ["Hanoi", "Ha Long Bay", "Hoi An"],
+    "golden triangle": ["Delhi", "Agra", "Jaipur"],
+}
+
+
+def resolve_trip_bases(
+    destination: str,
+    duration_days: int,
+    query: str = "",
+    triage_bases: Optional[List[str]] = None,
+) -> List[str]:
+    """Determines 1-3 realistic overnight base hubs for a trip (single-city stays stay 1 base)."""
+    dest = (destination or "").strip()
+    dur = max(1, int(duration_days or 1))
+    max_hubs = 1 if dur <= 2 else (2 if dur <= 4 else 3)
+
+    def _dedupe(items: List[str]) -> List[str]:
+        out: List[str] = []
+        seen = set()
+        for raw in items:
+            cleaned = re.sub(r"\s+", " ", str(raw or "").strip(" ,;-")).strip()
+            if not cleaned or len(cleaned) < 2:
+                continue
+            key = cleaned.lower()
+            if key not in seen and key not in _NON_LOCATION_WORDS:
+                seen.add(key)
+                out.append(cleaned[:60])
+            if len(out) >= max_hubs:
+                break
+        return out
+
+    # 1. Explicit multi-city route inside the user query (e.g. "Zurich to Interlaken to Lucerne", "A, B and C")
+    q = query or ""
+    if max_hubs >= 2:
+        to_chain = re.findall(r"\b([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)?)\s+(?:to|->|→)\s+([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)?)", q)
+        if to_chain:
+            flat = [stop for pair in to_chain for stop in pair]
+            cand = _dedupe(flat)
+            if len(cand) >= 2:
+                return cand
+        ns_goa = "north goa" in q.lower() and "south goa" in q.lower()
+        if ns_goa:
+            return _dedupe(["North Goa", "South Goa"])
+
+    # 2. Triage LLM route_bases (when LLM genuinely identified a multi-hub itinerary)
+    if triage_bases:
+        cand = _dedupe(triage_bases)
+        if len(cand) >= 2:
+            return cand
+        if len(cand) == 1 and not dest:
+            return cand
+
+    # 3. Well-known regional/country multi-base routes (Goa/Bali split only at 4+ days)
+    d_low = dest.lower()
+    if d_low == "goa" and dur >= 4:
+        return ["North Goa", "South Goa"][:max_hubs]
+    if d_low == "bali" and dur >= 4:
+        return ["Ubud", "Seminyak"][:max_hubs]
+    for region, hubs in _REGION_DEFAULT_BASES.items():
+        if region == d_low or re.search(rf"\b{re.escape(region)}\b", d_low):
+            return hubs[:max_hubs]
+
+    return [dest] if dest else []
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. Stays & Neighborhoods Specialist Adapter
 # ─────────────────────────────────────────────────────────────────────────────
@@ -811,6 +892,7 @@ async def fetch_stays_evidence(
     budget_max_per_night: Optional[float],
     currency: str,
     interests: List[str],
+    route_bases: Optional[List[str]] = None,
 ) -> Tuple[Dict[str, Any], List[str], str, AgentTrace]:
     t0 = time.monotonic()
     verified_urls: List[str] = []
@@ -868,7 +950,12 @@ async def fetch_stays_evidence(
     elif on_vercel:
         skip_reason = "Serverless runtime: npx MCP skipped; used Tavily live search"
 
-    # 2. Tavily dual domain-targeted Airbnb + Hotels search (then broad fallback)
+    # 2. Tavily dual domain-targeted Airbnb + Hotels search (per overnight base on multi-hub trips!)
+    bases = [b.strip() for b in (route_bases or [destination]) if b and b.strip()][:3]
+    if not bases:
+        bases = [destination]
+    is_multi_base = len(bases) > 1
+
     async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT, headers={"User-Agent": _USER_AGENT}) as client:
         try:
             budget_phrase = ""
@@ -877,36 +964,57 @@ async def fetch_stays_evidence(
             elif budget_tier:
                 budget_phrase = f"{budget_tier} boutique stays"
             vibe_phrase = " ".join(interests[:2])
-            airbnb_q = f"{destination} {budget_phrase} {vibe_phrase} Airbnb stays".strip()
-            hotel_q = f"{destination} hotels resorts {budget_phrase} {vibe_phrase}".strip()
+            per_call_max = 2 if len(bases) >= 3 else (3 if is_multi_base else 4)
 
-            ab_res, ht_res = await asyncio.gather(
-                _tavily_search(client, airbnb_q, max_results=4, include_domains=_AIRBNB_DOMAINS),
-                _tavily_search(client, hotel_q, max_results=4, include_domains=_HOTEL_DOMAINS),
-                return_exceptions=True,
-            )
-            airbnb_list = ab_res if isinstance(ab_res, list) else []
-            hotel_list = ht_res if isinstance(ht_res, list) else []
-            results = _interleave_stay_results(airbnb_list, hotel_list)
-            partial_note: Optional[str] = None
-            if isinstance(ab_res, Exception) and not isinstance(ht_res, Exception):
-                partial_note = "Airbnb search sub-query failed; showing verified hotel sources"
-            elif isinstance(ht_res, Exception) and not isinstance(ab_res, Exception):
-                partial_note = "Hotel search sub-query failed; showing verified Airbnb sources"
+            async def _search_base(base_name: str) -> Tuple[str, List[Dict[str, str]], List[Dict[str, str]], Optional[str]]:
+                airbnb_q = f"{base_name} {budget_phrase} {vibe_phrase} Airbnb stays".strip()
+                hotel_q = f"{base_name} hotels resorts {budget_phrase} {vibe_phrase}".strip()
+                ab_r, ht_r = await asyncio.gather(
+                    _tavily_search(client, airbnb_q, max_results=per_call_max, include_domains=_AIRBNB_DOMAINS),
+                    _tavily_search(client, hotel_q, max_results=per_call_max, include_domains=_HOTEL_DOMAINS),
+                    return_exceptions=True,
+                )
+                ab_l = ab_r if isinstance(ab_r, list) else []
+                ht_l = ht_r if isinstance(ht_r, list) else []
+                note = None
+                if isinstance(ab_r, Exception) and not isinstance(ht_r, Exception):
+                    note = f"Airbnb query failed for {base_name}"
+                elif isinstance(ht_r, Exception) and not isinstance(ab_r, Exception):
+                    note = f"Hotel query failed for {base_name}"
+                elif isinstance(ab_r, Exception) and isinstance(ht_r, Exception):
+                    note = f"Stay queries failed for {base_name}"
+                if not ab_l and not ht_l and not (isinstance(ab_r, Exception) and isinstance(ht_r, Exception)):
+                    broad_q = f"best Airbnb stays hotels {base_name} {budget_phrase} {vibe_phrase}".strip()
+                    broad_r = await _tavily_search(client, broad_q, max_results=3)
+                    return base_name, [], broad_r, f"Broad search used for {base_name}"
+                return base_name, ab_l, ht_l, note
 
-            if not results:
-                # Broad fallback without include_domains when niche destinations lack indexed Airbnb/OTA pages
-                broad_q = f"best Airbnb stays hotels {destination} {budget_phrase} {vibe_phrase}".strip()
-                results = await _tavily_search(client, broad_q, max_results=6)
-                partial_note = partial_note or "Used broad web stays search (no direct Airbnb/hotel domain matches)"
+            base_results = await asyncio.gather(*(_search_base(b) for b in bases), return_exceptions=True)
 
-            if results:
-                items = []
-                for r in results:
+            items: List[Dict[str, Any]] = []
+            seen_base_url = set()
+            total_ab = 0
+            total_ht = 0
+            partial_notes: List[str] = []
+            for br in base_results:
+                if isinstance(br, Exception):
+                    partial_notes.append(f"One hub stay search failed ({type(br).__name__})")
+                    continue
+                b_name, ab_l, ht_l, b_note = br
+                total_ab += len(ab_l)
+                total_ht += len(ht_l)
+                if b_note:
+                    partial_notes.append(b_note)
+                interleaved = _interleave_stay_results(ab_l, ht_l)
+                for r in interleaved[: (4 if is_multi_base else 8)]:
+                    dedupe_key = (b_name.lower(), r["url"])
+                    if dedupe_key in seen_base_url:
+                        continue
+                    seen_base_url.add(dedupe_key)
                     if r["url"] not in verified_urls:
                         verified_urls.append(r["url"])
                     prices = extract_verified_prices(f"{r['title']} {r['content']}")
-                    corpus_parts.append(f"{r['title']} — {r['content']}")
+                    corpus_parts.append(f"[{b_name}] {r['title']} — {r['content']}")
                     items.append(
                         {
                             "title": r["title"],
@@ -914,9 +1022,13 @@ async def fetch_stays_evidence(
                             "snippet": r["content"],
                             "source": _format_source_domain(r["url"]),
                             "platform": _detect_stay_platform(r["url"]),
+                            "base_location": b_name,
                             "prices_in_snippet": prices,
                         }
                     )
+
+            partial_note = "; ".join(partial_notes) if partial_notes else None
+            if items:
                 used_fallback = (primary_tool == "Airbnb MCP") or bool(partial_note)
                 status_val = "fallback" if used_fallback else "ok"
                 fb_reason = skip_reason if primary_tool == "Airbnb MCP" else None
@@ -927,24 +1039,26 @@ async def fetch_stays_evidence(
                     display_name="Stays & Neighborhoods",
                     status=status_val,
                     primary_tool=primary_tool,
-                    tool_used="Tavily Airbnb + Hotels" if (airbnb_list or hotel_list) else "Tavily Search",
+                    tool_used="Tavily Multi-Base Stays" if is_multi_base else ("Tavily Airbnb + Hotels" if (total_ab or total_ht) else "Tavily Search"),
                     fallback_reason=fb_reason,
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     thinking_summary=(
-                        f"Found {len(airbnb_list)} Airbnb and {len(hotel_list)} hotel live sources for {destination} via Tavily."
-                        if (airbnb_list or hotel_list)
-                        else f"Found {len(items)} live stay sources for {destination} via broad Tavily search."
+                        f"Found {total_ab} Airbnb and {total_ht} hotel sources across {len(bases)} base hub(s): {', '.join(bases)}."
                     ),
                     confidence="medium",
                     item_count=len(items),
                 )
                 return {
                     "items": items,
+                    "bases_searched": bases,
                     "is_guide_only": False,
-                    "note": "Live Airbnb & hotel sources via Tavily (verify exact nightly rates & availability on the linked booking page).",
+                    "note": (
+                        f"Live Airbnb & hotel sources grouped across {', '.join(bases)} via Tavily "
+                        "(verify exact nightly rates & availability on the linked booking page)."
+                    ),
                 }, verified_urls, "\n".join(corpus_parts), trace
-            if isinstance(ab_res, Exception) and isinstance(ht_res, Exception):
-                skip_reason = f"Tavily stays unavailable ({type(ab_res).__name__})"
+            if partial_note:
+                skip_reason = partial_note
         except Exception as exc:
             skip_reason = f"Tavily stays unavailable ({type(exc).__name__})"
             logger.info("Tavily stays fallback triggered: %s", skip_reason)
@@ -1191,26 +1305,41 @@ async def fetch_transit_and_budget_evidence(
     origin: Optional[str],
     budget_tier: Optional[str],
     currency: str,
+    route_bases: Optional[List[str]] = None,
 ) -> Tuple[Dict[str, Any], List[str], str, AgentTrace]:
     t0 = time.monotonic()
     verified_urls: List[str] = []
     corpus_parts: List[str] = []
     fb_reason: Optional[str] = None
     year = datetime.date.today().year
+    bases = [b.strip() for b in (route_bases or []) if b and b.strip()][:3]
 
     async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT, headers={"User-Agent": _USER_AGENT}) as client:
-        # 1. Tavily concurrent transit + sourced daily budget guide
+        # 1. Tavily concurrent transit + inter-base legs + sourced daily budget guide
         try:
             route_prefix = f"from {origin} to {destination} " if origin else f"{destination} "
             tier = budget_tier or "mid-range"
             transit_q = f"{route_prefix}getting around local transport airport transfer train tips"
             budget_q = f"{destination} {tier} daily travel budget food local transport cost {currency} {year}"
-            t_res, b_res = await asyncio.gather(
+            coros = [
                 _tavily_search(client, transit_q, max_results=4),
                 _tavily_search(client, budget_q, max_results=4),
-                return_exceptions=True,
-            )
-            transit_items = t_res if isinstance(t_res, list) else []
+            ]
+            leg_labels: List[str] = []
+            for idx in range(len(bases) - 1):
+                leg = f"{bases[idx]} to {bases[idx + 1]}"
+                leg_labels.append(leg)
+                coros.append(_tavily_search(client, f"{leg} train bus travel time transfer cost", max_results=2))
+
+            gathered = await asyncio.gather(*coros, return_exceptions=True)
+            t_res, b_res = gathered[0], gathered[1]
+            leg_results = gathered[2:]
+
+            transit_items: List[Dict[str, str]] = list(t_res) if isinstance(t_res, list) else []
+            for leg_label, l_res in zip(leg_labels, leg_results, strict=False):
+                if isinstance(l_res, list):
+                    for lr in l_res:
+                        transit_items.append({**lr, "route_leg": leg_label})
             budget_items = b_res if isinstance(b_res, list) else []
             if transit_items or budget_items:
                 for r in transit_items + budget_items:
@@ -1219,25 +1348,27 @@ async def fetch_transit_and_budget_evidence(
                     corpus_parts.append(f"{r['title']} — {r['content']}")
                 sourced_budget_lines = _extract_budget_lines_from_results(budget_items, currency)
                 partial_note = None
-                if isinstance(t_res, Exception) or isinstance(b_res, Exception):
+                if any(isinstance(x, Exception) for x in gathered):
                     partial_note = "One Tavily sub-query failed; returned remaining verified results"
                 trace = AgentTrace(
                     agent="transit",
                     display_name="Transit & Cost Guide",
                     status="ok" if not partial_note else "fallback",
                     primary_tool="Tavily Search",
-                    tool_used="Tavily Search",
+                    tool_used="Tavily Route + Cost" if leg_labels else "Tavily Search",
                     fallback_reason=partial_note,
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     thinking_summary=(
-                        f"Collected {len(transit_items)} transit sources and {len(sourced_budget_lines)} "
-                        f"source-backed cost line(s) for {destination}."
+                        f"Collected {len(transit_items)} transit sources"
+                        + (f" (incl. {', '.join(leg_labels)})" if leg_labels else "")
+                        + f" and {len(sourced_budget_lines)} source-backed cost line(s) for {destination}."
                     ),
                     confidence="high" if (transit_items and sourced_budget_lines and not partial_note) else "medium",
                     item_count=len(transit_items) + len(budget_items),
                 )
                 return {
                     "transit": transit_items,
+                    "route_legs": leg_labels,
                     "budget_sources": budget_items,
                     "sourced_budget_lines": [b.model_dump() for b in sourced_budget_lines],
                 }, verified_urls, "\n".join(corpus_parts), trace

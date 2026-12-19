@@ -2619,6 +2619,76 @@ canvas#voiceOrbCanvas {
   min-width: 0;
 }
 
+.tour-route-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: var(--sand-50);
+  border: 1px solid var(--sand-200);
+}
+
+.tour-route-pill {
+  border: 1px solid var(--sand-300);
+  background: #FFFFFF;
+  color: var(--sand-900);
+  font-family: var(--st-font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.tour-route-pill:hover {
+  border-color: var(--terracotta-400);
+  background: var(--terracotta-50);
+}
+
+.tour-route-arrow {
+  color: var(--terracotta-600);
+  font-weight: 700;
+  font-size: 0.85rem;
+}
+
+.tour-base-group {
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 12px;
+  background: var(--sand-50);
+  border: 1px solid var(--sand-200);
+}
+
+.tour-base-group:last-of-type {
+  margin-bottom: 0;
+}
+
+.tour-base-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  color: var(--sand-900);
+  font-size: 0.92rem;
+}
+
+.tour-transit-banner {
+  display: grid;
+  grid-template-columns: 108px 1fr;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: var(--sage-50);
+  border: 1px solid var(--sage-200);
+  border-radius: 11px;
+  font-size: 0.83rem;
+}
+
 .tour-day-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -2732,7 +2802,7 @@ canvas#voiceOrbCanvas {
 
 @media (max-width: 640px) {
   .tour-slot-row { grid-template-columns: 1fr; gap: 4px; }
-  .tour-day-stay-banner { grid-template-columns: 1fr; gap: 4px; }
+  .tour-day-stay-banner, .tour-transit-banner { grid-template-columns: 1fr; gap: 4px; }
   .tour-swarm-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 

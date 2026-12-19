@@ -1308,9 +1308,112 @@ def test_stays_dual_domain_search_and_critic_url_rebind(monkeypatch):
     assert by_name["Santana Beach Resort"].url == "https://www.booking.com/hotel/in/santana-beach.html"
     assert by_name["Santana Beach Resort"].price_per_night == 3200.0
     assert by_name["Mandre House by Artios Stays"].url == "https://www.airbnb.co.in/rooms/555"
-    # Day-by-day markdown includes check-in / check-out stay link
-    assert "Check-in / Stay:" in finalized.markdown_export
-    assert "Check-out:" in finalized.markdown_export
+    # Day-by-day markdown includes check-in / overnight stay link
+    assert "Check-in & Stay:" in finalized.markdown_export
+    assert "Overnight Stay:" in finalized.markdown_export
     assert "booking.com/hotel/in/santana-beach.html" in finalized.markdown_export
+
+
+def test_multibase_route_stays_transit_and_critic_no_cross_city_leak(monkeypatch):
+    # 1. Base resolution: multi-hub for regional/multi-city, single base for short city trip
+    assert swarm_tools.resolve_trip_bases("Switzerland", 5) == ["Zurich", "Interlaken", "Lucerne"]
+    assert swarm_tools.resolve_trip_bases("Switzerland", 4) == ["Zurich", "Interlaken"]
+    assert swarm_tools.resolve_trip_bases("Goa", 3) == ["Goa"]
+    assert swarm_tools.resolve_trip_bases("Goa", 4) == ["North Goa", "South Goa"]
+    assert swarm_tools.resolve_trip_bases("Tokyo", 3) == ["Tokyo"]
+    assert swarm_tools.resolve_trip_bases("India", 4, query="Jaipur to Udaipur road trip") == ["Jaipur", "Udaipur"]
+
+    # 2. Multi-base stays + inter-base transit adapter queries each hub
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("TAVILY_API_KEY", "test-tavily")
+    d1 = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+    d2 = (datetime.date.today() + datetime.timedelta(days=2)).isoformat()
+    d3 = (datetime.date.today() + datetime.timedelta(days=3)).isoformat()
+    d4 = (datetime.date.today() + datetime.timedelta(days=4)).isoformat()
+    d5 = (datetime.date.today() + datetime.timedelta(days=5)).isoformat()
+
+    def multi_handler(request: httpx.Request):
+        q = json.loads(request.content.decode())["query"].lower()
+        if "zurich to interlaken" in q:
+            return httpx.Response(200, json={"results": [
+                {"title": "Zurich to Interlaken Train", "url": "https://www.sbb.ch/en/zurich-interlaken", "content": "Direct IC/IR train takes about 1h50m."},
+            ]})
+        if "zurich" in q and "airbnb" in q:
+            return httpx.Response(200, json={"results": [
+                {"title": "Old Town Loft Zurich", "url": "https://www.airbnb.com/rooms/zrh1", "content": "Old Town Loft Zurich CHF 180/night."},
+            ]})
+        if "zurich" in q and "hotel" in q:
+            return httpx.Response(200, json={"results": [
+                {"title": "Hotel Adler Zurich", "url": "https://www.booking.com/hotel/ch/adler.html", "content": "Hotel Adler Zurich CHF 220/night."},
+            ]})
+        if "interlaken" in q and "airbnb" in q:
+            return httpx.Response(200, json={"results": [
+                {"title": "Alpine Chalet Interlaken", "url": "https://www.airbnb.com/rooms/int1", "content": "Alpine Chalet Interlaken CHF 200/night."},
+            ]})
+        return httpx.Response(200, json={"results": [
+            {"title": "Interlaken Guides", "url": "https://example.org/swiss", "content": "Old Town Zurich walk and Harder Kulm viewpoint."},
+        ]})
+
+    _mock_httpx(monkeypatch, multi_handler)
+    st_ev, st_urls, st_corpus, st_tr = asyncio.run(
+        swarm_tools.fetch_stays_evidence("Switzerland", d1, d5, 2, 0, "mid", None, "CHF", ["nature"], route_bases=["Zurich", "Interlaken"])
+    )
+    assert st_tr.tool_used == "Tavily Multi-Base Stays"
+    bases_found = {it["base_location"] for it in st_ev["items"]}
+    assert bases_found == {"Zurich", "Interlaken"}
+
+    tr_ev, tr_urls, tr_corpus, _ = asyncio.run(
+        swarm_tools.fetch_transit_and_budget_evidence("Switzerland", None, "mid", "CHF", route_bases=["Zurich", "Interlaken"])
+    )
+    assert tr_ev["route_legs"] == ["Zurich to Interlaken"]
+    assert "https://www.sbb.ch/en/zurich-interlaken" in tr_urls
+
+    # 3. Critic MUST block Zurich hotel on Interlaken night, assign Alpine Chalet, compute exact 2n+2n budget
+    plan = TripPlan(
+        destination="Switzerland",
+        checkin=d1,
+        checkout=d5,
+        duration_days=4,
+        currency="CHF",
+        route_bases=["Zurich", "Interlaken"],
+        stays=[
+            StayOption(name="Old Town Loft Zurich", price_per_night=180, price_currency="CHF", url="https://www.airbnb.com/rooms/zrh1", is_primary=True),
+            StayOption(name="Alpine Chalet Interlaken", price_per_night=200, price_currency="CHF", url="https://www.airbnb.com/rooms/int1"),
+        ],
+        days=[
+            ItineraryDay(day_number=1, date=d1, theme="Zurich Arrival", overnight_base="Zurich", stay_action="check_in", stay_name="Old Town Loft Zurich", slots=[ActivitySlot(period="Morning", title="Old Town Zurich walk")]),
+            ItineraryDay(day_number=2, date=d2, theme="Zurich Old Town", overnight_base="Zurich", stay_action="stay", stay_name="Old Town Loft Zurich", slots=[ActivitySlot(period="Morning", title="Old Town Zurich walk")]),
+            # Deliberately try to assign Zurich hotel to Interlaken night -> Critic MUST fix it!
+            ItineraryDay(day_number=3, date=d3, theme="Move to Interlaken", overnight_base="Interlaken", stay_action="switch_base", stay_name="Old Town Loft Zurich", transit_from_prev="Direct IC/IR train (~1h50m)", transit_url="https://www.sbb.ch/en/zurich-interlaken", slots=[ActivitySlot(period="Afternoon", title="Harder Kulm viewpoint")]),
+            ItineraryDay(day_number=4, date=d4, theme="Interlaken Peaks", overnight_base="Interlaken", stay_action="stay", stay_name="Alpine Chalet Interlaken", slots=[ActivitySlot(period="Morning", title="Harder Kulm viewpoint")]),
+        ],
+    )
+    finalized, audit, failure, _ = asyncio.run(
+        swarm_agents.run_critic(
+            plan=plan,
+            constraints=TripConstraints(destination="Switzerland", checkin=d1, checkout=d5, duration_days=4, currency="CHF", route_bases=["Zurich", "Interlaken"]),
+            evidence={
+                "stays": st_ev,
+                "experiences": {"attractions": [{"title": "Swiss Highlights", "url": "https://example.org/swiss", "content": "Old Town Zurich walk and Harder Kulm viewpoint."}]},
+                "transit": tr_ev,
+            },
+            verified_urls=st_urls + tr_urls + ["https://example.org/swiss"],
+            corpus_map={"stays": st_corpus, "experiences": "Old Town Zurich walk and Harder Kulm viewpoint.", "transit": tr_corpus},
+            traces=[st_tr],
+        )
+    )
+    assert failure is None
+    assert finalized.days[0].stay_name == "Old Town Loft Zurich"
+    assert finalized.days[0].stay_checkin == d1 and finalized.days[0].stay_checkout == d3
+    assert finalized.days[2].stay_action == "switch_base"
+    assert finalized.days[2].stay_name == "Alpine Chalet Interlaken"  # Zurich hotel REJECTED!
+    assert finalized.days[2].stay_checkin == d3 and finalized.days[2].stay_checkout == d5
+    assert finalized.days[2].transit_url == "https://www.sbb.ch/en/zurich-interlaken"
+    # Exact multi-block budget: 2 * 180 + 2 * 200 = CHF 760
+    assert len(finalized.base_blocks) == 2
+    assert finalized.budget.stays_total == 760.0
+    assert "**Route & Bases:** Zurich (2n) → Interlaken (2n)" in finalized.markdown_export
+    assert "Move Base & Check-in:" in finalized.markdown_export
+
 
 
