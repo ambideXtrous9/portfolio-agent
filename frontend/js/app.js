@@ -1472,94 +1472,139 @@ const ARCH_DATA = {
     ],
   },
   tour: {
-    title: "MCP-Powered LangGraph Tour Agent Architecture",
-    badge: "LangGraph + Airbnb MCP + PostgreSQL Checkpointer",
-    protocol: "LangGraph StateGraph + Real-time Streaming WebSocket",
-    svg: `<svg viewBox="0 0 860 220" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg" style="display: block; max-height: 240px;">
+    title: "7-Agent Fail-Closed Tour Swarm Architecture",
+    badge: "LangGraph + Real-Data Critic + Neon AsyncPostgresSaver",
+    protocol: "POST /api/tour/stream (SSE) + Inline Clarify + Grounded Synthesis",
+    svg: `<svg viewBox="0 0 920 285" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg" style="display: block; max-height: 285px;">
       <defs>
         <linearGradient id="gradTRPrompt" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#FDFCFB"/><stop offset="100%" stop-color="#F6F3EE"/></linearGradient>
-        <linearGradient id="gradTRSuper" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#FDF6F4"/><stop offset="100%" stop-color="#F8ECE7"/></linearGradient>
-        <linearGradient id="gradTRBnb" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#FFF1F2"/><stop offset="100%" stop-color="#FFE4E6"/></linearGradient>
-        <linearGradient id="gradTRMeteo" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#F0FDF4"/><stop offset="100%" stop-color="#DCFCE7"/></linearGradient>
-        <linearGradient id="gradTRWeb" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#FDFCFB"/><stop offset="100%" stop-color="#F6F3EE"/></linearGradient>
-        <linearGradient id="gradTRAggr" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#F3F6F4"/><stop offset="100%" stop-color="#E4ECE6"/></linearGradient>
-        <linearGradient id="gradTROut" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#FDFCFB"/><stop offset="100%" stop-color="#F6F3EE"/></linearGradient>
+        <linearGradient id="gradTRTriage" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#FDF6F4"/><stop offset="100%" stop-color="#F8ECE7"/></linearGradient>
+        <linearGradient id="gradTRBnb" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#FFF1F0"/><stop offset="100%" stop-color="#FDE4E1"/></linearGradient>
+        <linearGradient id="gradTRMeteo" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#F3F6F4"/><stop offset="100%" stop-color="#E4ECE6"/></linearGradient>
+        <linearGradient id="gradTRWeb" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#FCF7EE"/><stop offset="100%" stop-color="#F7ECDA"/></linearGradient>
+        <linearGradient id="gradTRCritic" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#EEF4F0"/><stop offset="100%" stop-color="#DCE8DF"/></linearGradient>
         <marker id="arrowTR" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 8 5 L 0 9 z" fill="#C8684D"/></marker>
         <marker id="arrowTRGreen" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 8 5 L 0 9 z" fill="#4F7560"/></marker>
+        <marker id="arrowTRMuted" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M 0 1 L 8 5 L 0 9 z" fill="#8E8270"/></marker>
         <filter id="shadowTR" x="-5%" y="-5%" width="115%" height="115%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-opacity="0.08"/></filter>
       </defs>
-      <path d="M 135 110 L 175 110" stroke="#C8684D" stroke-width="2" marker-end="url(#arrowTR)"/>
-      <path d="M 315 90 C 335 90, 335 40, 355 40" stroke="#C8684D" stroke-width="2" fill="none" marker-end="url(#arrowTR)"/>
-      <path d="M 315 110 L 355 110" stroke="#C8684D" stroke-width="2" marker-end="url(#arrowTR)"/>
-      <path d="M 315 130 C 335 130, 335 180, 355 180" stroke="#C8684D" stroke-width="2" fill="none" marker-end="url(#arrowTR)"/>
-      <path d="M 505 40 C 525 40, 525 90, 545 90" stroke="#C8684D" stroke-width="2" fill="none" marker-end="url(#arrowTR)"/>
-      <path d="M 505 110 L 545 110" stroke="#C8684D" stroke-width="2" marker-end="url(#arrowTR)"/>
-      <path d="M 505 180 C 525 180, 525 130, 545 130" stroke="#C8684D" stroke-width="2" fill="none" marker-end="url(#arrowTR)"/>
-      <path d="M 685 110 L 725 110" stroke="#4F7560" stroke-width="2" marker-end="url(#arrowTRGreen)"/>
+      <!-- Forward edges -->
+      <path d="M 118 112 L 146 112" stroke="#C8684D" stroke-width="1.8" marker-end="url(#arrowTR)"/>
+      <!-- Triage -> Inline Clarify -->
+      <path d="M 206 146 L 206 198" stroke="#C8684D" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#arrowTR)"/>
+      <!-- Triage -> 4 Parallel Specialists -->
+      <path d="M 266 96 C 284 96, 284 36, 304 36" stroke="#C8684D" stroke-width="1.7" fill="none" marker-end="url(#arrowTR)"/>
+      <path d="M 266 108 C 284 108, 284 86, 304 86" stroke="#C8684D" stroke-width="1.7" fill="none" marker-end="url(#arrowTR)"/>
+      <path d="M 266 118 C 284 118, 284 136, 304 136" stroke="#C8684D" stroke-width="1.7" fill="none" marker-end="url(#arrowTR)"/>
+      <path d="M 266 130 C 284 130, 284 186, 304 186" stroke="#C8684D" stroke-width="1.7" fill="none" marker-end="url(#arrowTR)"/>
+      <!-- 4 Specialists -> Fail-Closed Planner -->
+      <path d="M 468 36 C 488 36, 488 96, 508 96" stroke="#C8684D" stroke-width="1.7" fill="none" marker-end="url(#arrowTR)"/>
+      <path d="M 468 86 C 488 86, 488 106, 508 106" stroke="#C8684D" stroke-width="1.7" fill="none" marker-end="url(#arrowTR)"/>
+      <path d="M 468 136 C 488 136, 488 118, 508 118" stroke="#C8684D" stroke-width="1.7" fill="none" marker-end="url(#arrowTR)"/>
+      <path d="M 468 186 C 488 186, 488 128, 508 128" stroke="#C8684D" stroke-width="1.7" fill="none" marker-end="url(#arrowTR)"/>
+      <!-- Planner -> Critic -> Dashboard -->
+      <path d="M 632 112 L 656 112" stroke="#4F7560" stroke-width="1.8" marker-end="url(#arrowTRGreen)"/>
+      <path d="M 780 112 L 804 112" stroke="#4F7560" stroke-width="1.8" marker-end="url(#arrowTRGreen)"/>
+      <!-- Fail-closed branches -> Failure Card -->
+      <path d="M 570 146 L 570 218 L 652 218" stroke="#C8684D" stroke-width="1.5" stroke-dasharray="4,3" fill="none" marker-end="url(#arrowTR)"/>
+      <path d="M 718 146 L 718 196" stroke="#C8684D" stroke-width="1.5" stroke-dasharray="4,3" fill="none" marker-end="url(#arrowTR)"/>
+      <!-- Checkpoint persistence line -->
+      <path d="M 858 146 L 858 262 L 206 262 L 206 250" stroke="#8E8270" stroke-width="1.4" stroke-dasharray="4,3" fill="none" marker-end="url(#arrowTRMuted)"/>
+      <text x="530" y="274" font-size="9" font-weight="600" fill="#6F6556" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Neon AsyncPostgresSaver Snapshot Checkpointer · Per-thread IDOR (404) · Refine Reuses Evidence</text>
+
+      <!-- Nodes -->
       <g filter="url(#shadowTR)">
-        <rect x="15" y="75" width="120" height="70" rx="10" fill="url(#gradTRPrompt)" stroke="#C8684D" stroke-width="1.5"/>
-        <text x="75" y="102" font-size="12" font-weight="700" fill="#23201B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Travel Request</text>
-        <text x="75" y="119" font-size="9.5" fill="#C8684D" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Destination &amp; Dates</text>
-        <text x="75" y="133" font-size="9" fill="#6B7280" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Budget &amp; Guests</text>
+        <rect x="12" y="78" width="106" height="68" rx="10" fill="url(#gradTRPrompt)" stroke="#C8684D" stroke-width="1.5"/>
+        <text x="65" y="102" font-size="11" font-weight="700" fill="#23201B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">User Query</text>
+        <text x="65" y="118" font-size="8.8" fill="#B2543B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">POST /tour/stream</text>
+        <text x="65" y="131" font-size="8.3" fill="#6F6556" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">SSE + REST fallback</text>
       </g>
       <g filter="url(#shadowTR)">
-        <rect x="175" y="75" width="140" height="70" rx="10" fill="url(#gradTRSuper)" stroke="#8E8270" stroke-width="1.5"/>
-        <text x="245" y="102" font-size="12" font-weight="700" fill="#23201B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Supervisor Graph</text>
-        <text x="245" y="119" font-size="9.5" fill="#B2543B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">LangGraph StateFlow</text>
-        <text x="245" y="133" font-size="9" fill="#6B7280" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Parallel Tool Planner</text>
+        <rect x="148" y="78" width="118" height="68" rx="10" fill="url(#gradTRTriage)" stroke="#8E8270" stroke-width="1.5"/>
+        <text x="207" y="101" font-size="11" font-weight="700" fill="#23201B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">1. Triage Agent</text>
+        <text x="207" y="117" font-size="8.6" fill="#B2543B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Groq + Regex Fallback</text>
+        <text x="207" y="130" font-size="8.2" fill="#6F6556" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">new_trip / refine</text>
       </g>
       <g filter="url(#shadowTR)">
-        <rect x="355" y="12" width="150" height="56" rx="8" fill="url(#gradTRBnb)" stroke="#E11D48" stroke-width="1.5"/>
-        <text x="430" y="34" font-size="11" font-weight="700" fill="#881337" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Airbnb MCP Server</text>
-        <text x="430" y="50" font-size="9" fill="#BE123C" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Real Stays, Prices &amp; Rating</text>
+        <rect x="136" y="200" width="140" height="46" rx="9" fill="#FAF8F5" stroke="#C8684D" stroke-width="1.4" stroke-dasharray="4,2"/>
+        <text x="206" y="219" font-size="10" font-weight="700" fill="#23201B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Inline Clarify Card</text>
+        <text x="206" y="233" font-size="8.1" fill="#6F6556" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Pick or Skip &amp; defaults</text>
+      </g>
+
+      <!-- 4 Parallel Specialists -->
+      <g filter="url(#shadowTR)">
+        <rect x="306" y="14" width="162" height="42" rx="8" fill="url(#gradTRMeteo)" stroke="#4F7560" stroke-width="1.4"/>
+        <text x="387" y="31" font-size="10" font-weight="700" fill="#2D4739" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">2. Weather &amp; Climate</text>
+        <text x="387" y="45" font-size="7.4" fill="#4F7560" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">WeatherAPI → Open-Meteo → Nominatim</text>
       </g>
       <g filter="url(#shadowTR)">
-        <rect x="355" y="82" width="150" height="56" rx="8" fill="url(#gradTRMeteo)" stroke="#059669" stroke-width="1.5"/>
-        <text x="430" y="104" font-size="11" font-weight="700" fill="#2D4739" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Open-Meteo Weather</text>
-        <text x="430" y="120" font-size="9" fill="#047857" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">7-Day Hourly Forecast</text>
+        <rect x="306" y="64" width="162" height="42" rx="8" fill="url(#gradTRBnb)" stroke="#C8684D" stroke-width="1.4"/>
+        <text x="387" y="81" font-size="10" font-weight="700" fill="#7D2A23" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">3. Stays (Airbnb + Hotels)</text>
+        <text x="387" y="95" font-size="8.2" fill="#9A342B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">MCP / Dual Tavily → Wikivoyage</text>
       </g>
       <g filter="url(#shadowTR)">
-        <rect x="355" y="152" width="150" height="56" rx="8" fill="url(#gradTRWeb)" stroke="#D97706" stroke-width="1.5"/>
-        <text x="430" y="174" font-size="11" font-weight="700" fill="#78350F" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Attractions &amp; Dining</text>
-        <text x="430" y="190" font-size="9" fill="#B45309" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">DuckDuckGo / Tavily Search</text>
+        <rect x="306" y="114" width="162" height="42" rx="8" fill="url(#gradTRWeb)" stroke="#C27B23" stroke-width="1.4"/>
+        <text x="387" y="131" font-size="10" font-weight="700" fill="#78350F" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">4. Experiences &amp; Dining</text>
+        <text x="387" y="145" font-size="8.2" fill="#9A6017" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Dual Tavily → Wikivoyage / Wiki</text>
       </g>
       <g filter="url(#shadowTR)">
-        <rect x="545" y="75" width="140" height="70" rx="10" fill="url(#gradTRAggr)" stroke="#4F7560" stroke-width="1.5"/>
-        <text x="615" y="102" font-size="12" font-weight="700" fill="#2D4739" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">State Aggregator</text>
-        <text x="615" y="119" font-size="9.5" fill="#4F7560" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Merge Constraints</text>
-        <text x="615" y="133" font-size="9" fill="#6B7280" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Day-by-Day Optimizer</text>
+        <rect x="306" y="164" width="162" height="42" rx="8" fill="url(#gradTRPrompt)" stroke="#8E8270" stroke-width="1.4"/>
+        <text x="387" y="181" font-size="10" font-weight="700" fill="#23201B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">5. Transit &amp; Cost Guide</text>
+        <text x="387" y="195" font-size="8.2" fill="#6F6556" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Sourced Daily Costs + Frankfurter FX</text>
+      </g>
+
+      <g filter="url(#shadowTR)">
+        <rect x="510" y="78" width="122" height="68" rx="10" fill="url(#gradTRTriage)" stroke="#C8684D" stroke-width="1.5"/>
+        <text x="571" y="101" font-size="10.8" font-weight="700" fill="#23201B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">6. Planner</text>
+        <text x="571" y="116" font-size="8.5" fill="#B2543B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Fail-Closed Synthesis</text>
+        <text x="571" y="129" font-size="8" fill="#6F6556" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">&lt;untrusted_evidence&gt;</text>
       </g>
       <g filter="url(#shadowTR)">
-        <rect x="725" y="75" width="120" height="70" rx="10" fill="url(#gradTROut)" stroke="#C8684D" stroke-width="1.5"/>
-        <text x="785" y="102" font-size="12" font-weight="700" fill="#23201B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Trip Itinerary</text>
-        <text x="785" y="119" font-size="9.5" fill="#2563EB" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Interactive Plan</text>
-        <text x="785" y="133" font-size="9" fill="#6B7280" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Airbnb Cards + Weather</text>
+        <rect x="658" y="78" width="122" height="68" rx="10" fill="url(#gradTRCritic)" stroke="#4F7560" stroke-width="1.5"/>
+        <text x="719" y="101" font-size="10.8" font-weight="700" fill="#2D4739" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">7. Critic Audit</text>
+        <text x="719" y="116" font-size="8.5" fill="#4F7560" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">URL &amp; Price Binding</text>
+        <text x="719" y="129" font-size="8" fill="#6F6556" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Rain Swap + Grounding</text>
+      </g>
+      <g filter="url(#shadowTR)">
+        <rect x="654" y="198" width="128" height="44" rx="9" fill="#FDF2F0" stroke="#C8684D" stroke-width="1.4"/>
+        <text x="718" y="216" font-size="9.8" font-weight="700" fill="#7D2A23" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Honest Failure Card</text>
+        <text x="718" y="230" font-size="8" fill="#9A342B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Raw sources + Retry</text>
+      </g>
+      <g filter="url(#shadowTR)">
+        <rect x="806" y="78" width="102" height="68" rx="10" fill="url(#gradTRPrompt)" stroke="#23201B" stroke-width="1.5"/>
+        <text x="857" y="101" font-size="10.5" font-weight="700" fill="#23201B" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Trip UI</text>
+        <text x="857" y="116" font-size="8.3" fill="#4F7560" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Stays + Day Tabs</text>
+        <text x="857" y="129" font-size="8" fill="#6F6556" text-anchor="middle" font-family="'Plus Jakarta Sans', sans-serif">Trace + .md Export</text>
       </g>
     </svg>`,
     steps: [
       {
-        title: "1. Natural Vacation Intent",
-        desc: "Extracts vacation destination, duration, guest party size, and travel style from conversational input.",
+        title: "1. Concierge Triage & Inline Clarification",
+        desc: "Extracts structured trip constraints via Groq (with regex fallback). When destination or key preferences are unclear, pauses cleanly with an inline clarification card and a <em>Skip &amp; use smart defaults</em> option; on follow-up edits, refreshes only impacted specialists (or all 4 on destination switch).",
       },
       {
-        title: "2. LangGraph Supervisor",
-        desc: "Constructs an acyclic task graph, scheduling concurrent tool executions and managing state reduction.",
+        title: "2. Weather & Climate Specialist",
+        desc: "Disambiguates tricky destinations (e.g., Goa → Panaji, Manali → Himachal, Bali → Denpasar) via canonical map, Open-Meteo (<code>count=10</code>), and Nominatim fallback; prefers WeatherAPI when configured and honestly discloses past dates or trips beyond the 14-day forecast window.",
       },
       {
-        title: "3. Live Airbnb Query via MCP",
-        desc: "Dispatches MCP protocol requests to the Airbnb server to locate verified accommodations with pricing and ratings.",
+        title: "3. Stays Specialist (Airbnb + Hotels)",
+        desc: "Uses Airbnb MCP locally when <code>npx</code> is available (skipped cleanly on Vercel serverless) and runs dual domain-targeted Tavily searches for <strong>Airbnb</strong> and <strong>Hotel / OTA</strong> pages, falling back to Wikivoyage guide-only notes rather than inventing listings.",
       },
       {
-        title: "4. Multi-Source Meteorological Context",
-        desc: "Fetches live 7-day temperature, rainfall, and wind conditions via Open-Meteo API to adapt outdoor itineraries.",
+        title: "4. Experiences & Dining Specialist",
+        desc: "Runs concurrent Tavily attraction and dining searches with dietary/interest steering (spam domains excluded), falling back to Wikivoyage/Wikipedia extracts when search is unavailable.",
       },
       {
-        title: "5. Structured Daily Itinerary",
-        desc: "Produces an actionable, day-by-day plan integrating weather badges, accommodation cards, and curated dining highlights.",
+        title: "5. Transit & Sourced Cost Guide",
+        desc: "Collects real transport tips and verbatim daily cost mentions (word-boundary regexes, package rejection, nearest-price binding) plus concurrent Frankfurter ECB FX conversion under a 4s cap — never LLM-invented budget numbers.",
       },
       {
-        title: "6. PostgreSQL State Checkpointing",
-        desc: "Persists supervisor graph state transitions and checkpoints to PostgreSQL with <code>AsyncPostgresSaver</code>, enabling resume and thread isolation.",
+        title: "6. Fail-Closed Synthesis Planner",
+        desc: "Runs inside a single wall-clock budget (42s Vercel / 50s local) with fetched snippets isolated in <code>&lt;untrusted_web_evidence&gt;</code> tags against prompt injection. Refuses to synthesize when both stays and experiences lack real evidence.",
+      },
+      {
+        title: "7. Deterministic Critic & Neon Checkpointer",
+        desc: "Enforces strict HTTPS URL allowlisting, per-source stay URL rebinding, verbatim <code>(amount, currency)</code> and rating/review matching, slot grounding, sequential trip dates, clean indoor rain swaps, and Markdown/DOMPurify hardening — persisting thread snapshots in <code>AsyncPostgresSaver</code> with uniform <code>404</code> ownership checks.",
       },
     ],
   },

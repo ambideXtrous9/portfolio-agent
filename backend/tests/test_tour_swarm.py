@@ -223,7 +223,7 @@ def test_stays_adapter_skips_mcp_on_vercel_uses_tavily_then_wikivoyage(monkeypat
     ev, urls, corpus, trace = asyncio.run(
         swarm_tools.fetch_stays_evidence("Goa", tomorrow, co, 2, 0, "mid", 5000, "INR", ["beach"])
     )
-    assert trace.tool_used == "Tavily Search"
+    assert trace.tool_used == "Tavily Airbnb + Hotels"
     assert "https://www.airbnb.co.in/rooms/12345" in urls
     assert ev["items"][0]["prices_in_snippet"] == [(4200.0, "INR")]
 
@@ -1231,4 +1231,86 @@ def test_tour_api_404_oracle_retry_limits_and_ws_validation(client, monkeypatch)
 
     monkeypatch.setattr(swarm_graph, "get_tour_snapshot_graph", lambda: BrokenGraph())
     assert asyncio.run(swarm_graph.save_tour_thread_state("t-broken", {"phase": "plan"}, "u1")) is False
+
+
+def test_stays_dual_domain_search_and_critic_url_rebind(monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("TAVILY_API_KEY", "test-tavily")
+    tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+    co = (datetime.date.today() + datetime.timedelta(days=3)).isoformat()
+
+    def dual_handler(request: httpx.Request):
+        body = json.loads(request.content.decode())
+        domains = body.get("include_domains") or []
+        if "airbnb.co.in" in domains:
+            return httpx.Response(200, json={"results": [
+                {"title": "Mandre House by Artios Stays", "url": "https://www.airbnb.co.in/rooms/555", "content": "Mandre House beachfront villa ₹4,500/night."},
+            ]})
+        if "booking.com" in domains:
+            return httpx.Response(200, json={"results": [
+                {"title": "Santana Beach Resort", "url": "https://www.booking.com/hotel/in/santana-beach.html", "content": "Santana Beach Resort Candolim ₹3,200/night."},
+            ]})
+        return httpx.Response(200, json={"results": []})
+
+    _mock_httpx(monkeypatch, dual_handler)
+    ev, urls, corpus, tr = asyncio.run(
+        swarm_tools.fetch_stays_evidence("Goa", tomorrow, co, 2, 0, "mid", 5000, "INR", ["beach"])
+    )
+    assert tr.status == "ok"
+    assert tr.tool_used == "Tavily Airbnb + Hotels"
+    platforms = [it["platform"] for it in ev["items"]]
+    assert platforms == ["airbnb", "hotel"]
+    assert "https://www.airbnb.co.in/rooms/555" in urls
+    assert "https://www.booking.com/hotel/in/santana-beach.html" in urls
+
+    # Critic rebinds mismatched stay URL to the exact source mentioning that stay
+    plan = TripPlan(
+        destination="Goa",
+        checkin=tomorrow,
+        checkout=co,
+        duration_days=2,
+        currency="INR",
+        stays=[
+            StayOption(
+                name="Santana Beach Resort",
+                price_per_night=3200,
+                price_currency="INR",
+                url="https://www.airbnb.co.in/rooms/555",  # WRONG URL from other stay!
+                is_primary=True,
+            ),
+            StayOption(
+                name="Mandre House by Artios Stays",
+                price_per_night=4500,
+                price_currency="INR",
+                url="https://www.airbnb.co.in/rooms/555",
+            ),
+        ],
+        days=[
+            ItineraryDay(day_number=1, date=tomorrow, theme="Arrival", slots=[ActivitySlot(period="Morning", title="Calangute Beach")]),
+            ItineraryDay(day_number=2, date=co, theme="Departure", slots=[ActivitySlot(period="Morning", title="Calangute Beach")]),
+        ],
+    )
+    finalized, audit, failure, _ = asyncio.run(
+        swarm_agents.run_critic(
+            plan=plan,
+            constraints=TripConstraints(destination="Goa", checkin=tomorrow, checkout=co, duration_days=2, currency="INR"),
+            evidence={
+                "stays": ev,
+                "experiences": {"attractions": [{"title": "Calangute Beach", "url": "https://example.org/cal", "content": "Calangute Beach."}]},
+            },
+            verified_urls=urls + ["https://example.org/cal"],
+            corpus_map={"stays": corpus, "experiences": "Calangute Beach.", "transit": ""},
+            traces=[tr],
+        )
+    )
+    assert failure is None
+    by_name = {s.name: s for s in finalized.stays}
+    assert by_name["Santana Beach Resort"].url == "https://www.booking.com/hotel/in/santana-beach.html"
+    assert by_name["Santana Beach Resort"].price_per_night == 3200.0
+    assert by_name["Mandre House by Artios Stays"].url == "https://www.airbnb.co.in/rooms/555"
+    # Day-by-day markdown includes check-in / check-out stay link
+    assert "Check-in / Stay:" in finalized.markdown_export
+    assert "Check-out:" in finalized.markdown_export
+    assert "booking.com/hotel/in/santana-beach.html" in finalized.markdown_export
+
 

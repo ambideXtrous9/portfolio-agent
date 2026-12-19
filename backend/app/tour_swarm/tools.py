@@ -348,22 +348,24 @@ async def _tavily_search(
     client: httpx.AsyncClient,
     query: str,
     max_results: int = 5,
+    include_domains: Optional[List[str]] = None,
 ) -> List[Dict[str, str]]:
     """Queries Tavily Search API over HTTPS (no SDK dependency)."""
     api_key = os.getenv("TAVILY_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("TAVILY_API_KEY not configured")
-    resp = await client.post(
-        _TAVILY_SEARCH_URL,
-        json={
-            "api_key": api_key,
-            "query": query,
-            "search_depth": "basic",
-            "max_results": max_results,
-            "include_answer": False,
-            "exclude_domains": _TAVILY_EXCLUDED_DOMAINS,
-        },
-    )
+    body: Dict[str, Any] = {
+        "api_key": api_key,
+        "query": query,
+        "search_depth": "basic",
+        "max_results": max_results,
+        "include_answer": False,
+    }
+    if include_domains:
+        body["include_domains"] = include_domains
+    else:
+        body["exclude_domains"] = _TAVILY_EXCLUDED_DOMAINS
+    resp = await client.post(_TAVILY_SEARCH_URL, json=body)
     if resp.status_code != 200:
         raise RuntimeError(f"Tavily HTTP {resp.status_code}")
     data = resp.json()
@@ -769,6 +771,33 @@ async def fetch_weather_evidence(
     return {"weather_days": [], "summary": msg}, verified_urls, msg, trace
 
 
+_AIRBNB_DOMAINS = ["airbnb.co.in", "airbnb.com"]
+_HOTEL_DOMAINS = ["booking.com", "tripadvisor.in", "tripadvisor.com", "agoda.com", "makemytrip.com", "goibibo.com"]
+
+
+def _detect_stay_platform(url: str) -> str:
+    host = _format_source_domain(url)
+    if "airbnb." in host:
+        return "airbnb"
+    if any(h in host for h in ("booking.com", "tripadvisor.", "agoda.com", "makemytrip.com", "goibibo.com", "hotels.com")):
+        return "hotel"
+    return "web"
+
+
+def _interleave_stay_results(airbnb_res: List[Dict[str, str]], hotel_res: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    merged: List[Dict[str, str]] = []
+    seen = set()
+    max_len = max(len(airbnb_res), len(hotel_res), 0)
+    for i in range(max_len):
+        for bucket in (airbnb_res, hotel_res):
+            if i < len(bucket):
+                r = bucket[i]
+                if r["url"] not in seen:
+                    seen.add(r["url"])
+                    merged.append(r)
+    return merged[:8]
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. Stays & Neighborhoods Specialist Adapter
 # ─────────────────────────────────────────────────────────────────────────────
@@ -839,21 +868,43 @@ async def fetch_stays_evidence(
     elif on_vercel:
         skip_reason = "Serverless runtime: npx MCP skipped; used Tavily live search"
 
+    # 2. Tavily dual domain-targeted Airbnb + Hotels search (then broad fallback)
     async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT, headers={"User-Agent": _USER_AGENT}) as client:
-        # 2. Tavily live stays search
         try:
             budget_phrase = ""
             if budget_max_per_night:
                 budget_phrase = f"under {int(budget_max_per_night)} {currency} per night"
             elif budget_tier:
-                budget_phrase = f"{budget_tier} hotels boutique stays"
+                budget_phrase = f"{budget_tier} boutique stays"
             vibe_phrase = " ".join(interests[:2])
-            query = f"best Airbnb stays hotels {destination} {budget_phrase} {vibe_phrase}".strip()
-            results = await _tavily_search(client, query, max_results=6)
+            airbnb_q = f"{destination} {budget_phrase} {vibe_phrase} Airbnb stays".strip()
+            hotel_q = f"{destination} hotels resorts {budget_phrase} {vibe_phrase}".strip()
+
+            ab_res, ht_res = await asyncio.gather(
+                _tavily_search(client, airbnb_q, max_results=4, include_domains=_AIRBNB_DOMAINS),
+                _tavily_search(client, hotel_q, max_results=4, include_domains=_HOTEL_DOMAINS),
+                return_exceptions=True,
+            )
+            airbnb_list = ab_res if isinstance(ab_res, list) else []
+            hotel_list = ht_res if isinstance(ht_res, list) else []
+            results = _interleave_stay_results(airbnb_list, hotel_list)
+            partial_note: Optional[str] = None
+            if isinstance(ab_res, Exception) and not isinstance(ht_res, Exception):
+                partial_note = "Airbnb search sub-query failed; showing verified hotel sources"
+            elif isinstance(ht_res, Exception) and not isinstance(ab_res, Exception):
+                partial_note = "Hotel search sub-query failed; showing verified Airbnb sources"
+
+            if not results:
+                # Broad fallback without include_domains when niche destinations lack indexed Airbnb/OTA pages
+                broad_q = f"best Airbnb stays hotels {destination} {budget_phrase} {vibe_phrase}".strip()
+                results = await _tavily_search(client, broad_q, max_results=6)
+                partial_note = partial_note or "Used broad web stays search (no direct Airbnb/hotel domain matches)"
+
             if results:
                 items = []
                 for r in results:
-                    verified_urls.append(r["url"])
+                    if r["url"] not in verified_urls:
+                        verified_urls.append(r["url"])
                     prices = extract_verified_prices(f"{r['title']} {r['content']}")
                     corpus_parts.append(f"{r['title']} — {r['content']}")
                     items.append(
@@ -862,27 +913,38 @@ async def fetch_stays_evidence(
                             "url": r["url"],
                             "snippet": r["content"],
                             "source": _format_source_domain(r["url"]),
+                            "platform": _detect_stay_platform(r["url"]),
                             "prices_in_snippet": prices,
                         }
                     )
-                status_val = "fallback" if primary_tool == "Airbnb MCP" else "ok"
+                used_fallback = (primary_tool == "Airbnb MCP") or bool(partial_note)
+                status_val = "fallback" if used_fallback else "ok"
+                fb_reason = skip_reason if primary_tool == "Airbnb MCP" else None
+                if partial_note:
+                    fb_reason = f"{fb_reason}; {partial_note}" if fb_reason else partial_note
                 trace = AgentTrace(
                     agent="stays",
                     display_name="Stays & Neighborhoods",
                     status=status_val,
                     primary_tool=primary_tool,
-                    tool_used="Tavily Search",
-                    fallback_reason=skip_reason if status_val == "fallback" else None,
+                    tool_used="Tavily Airbnb + Hotels" if (airbnb_list or hotel_list) else "Tavily Search",
+                    fallback_reason=fb_reason,
                     latency_ms=int((time.monotonic() - t0) * 1000),
-                    thinking_summary=f"Found {len(items)} live stay sources for {destination} via Tavily.",
+                    thinking_summary=(
+                        f"Found {len(airbnb_list)} Airbnb and {len(hotel_list)} hotel live sources for {destination} via Tavily."
+                        if (airbnb_list or hotel_list)
+                        else f"Found {len(items)} live stay sources for {destination} via broad Tavily search."
+                    ),
                     confidence="medium",
                     item_count=len(items),
                 )
                 return {
                     "items": items,
                     "is_guide_only": False,
-                    "note": "Live web stay sources via Tavily (verify exact nightly rates & availability on the linked booking page).",
+                    "note": "Live Airbnb & hotel sources via Tavily (verify exact nightly rates & availability on the linked booking page).",
                 }, verified_urls, "\n".join(corpus_parts), trace
+            if isinstance(ab_res, Exception) and isinstance(ht_res, Exception):
+                skip_reason = f"Tavily stays unavailable ({type(ab_res).__name__})"
         except Exception as exc:
             skip_reason = f"Tavily stays unavailable ({type(exc).__name__})"
             logger.info("Tavily stays fallback triggered: %s", skip_reason)
