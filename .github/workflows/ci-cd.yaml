@@ -165,7 +165,7 @@ jobs:
       - name: Deploy to Vercel (Preview)
         id: deploy
         run: |
-          DEPLOYMENT_URL=$(vercel deploy --prebuilt --token=$VERCEL_TOKEN)
+          DEPLOYMENT_URL=$(vercel deploy --prebuilt --archive=tgz --token=$VERCEL_TOKEN)
           echo "url=$DEPLOYMENT_URL" >> $GITHUB_OUTPUT
           echo "### 🚀 Vercel Preview Deployment" >> $GITHUB_STEP_SUMMARY
           echo "Preview URL: $DEPLOYMENT_URL" >> $GITHUB_STEP_SUMMARY
@@ -226,7 +226,7 @@ jobs:
       - name: Deploy to Vercel (Production)
         id: deploy
         run: |
-          DEPLOYMENT_URL=$(vercel deploy --prebuilt --prod --token=$VERCEL_TOKEN)
+          DEPLOYMENT_URL=$(vercel deploy --prebuilt --prod --archive=tgz --token=$VERCEL_TOKEN)
           echo "url=$DEPLOYMENT_URL" >> $GITHUB_OUTPUT
           echo "### 🎉 Vercel Production Deployment Succeeded!" >> $GITHUB_STEP_SUMMARY
           echo "**Production URL:** [https://portfolio-agent-ai.vercel.app](https://portfolio-agent-ai.vercel.app)" >> $GITHUB_STEP_SUMMARY
