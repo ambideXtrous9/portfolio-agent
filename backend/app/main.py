@@ -100,8 +100,11 @@ async def ensure_db_initialized(request: Request, call_next):
     """Ensures database connection is initialized on serverless cold starts without blocking unrelated routes."""
     path = request.url.path
 
-    # Fast path: bypass DB checks for static files and pre-flight CORS
+    # Fast path: bypass DB checks for static files, pre-flight CORS, and OAuth routes
+    # (callback warms Postgres concurrently with the provider exchange after state verification)
     if request.method == "OPTIONS" or path.startswith(("/assets", "/css", "/js", "/favicon.ico")):
+        return await call_next(request)
+    if "/auth/oauth/" in path:
         return await call_next(request)
 
     # Initialize auth_db on demand if needed

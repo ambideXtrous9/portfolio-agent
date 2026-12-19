@@ -2109,6 +2109,90 @@ canvas#voiceOrbCanvas {
   font-size: 0.75rem;
   font-weight: 700;
   text-transform: uppercase;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.st-user-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+  display: block;
+}
+
+/* ── OAuth Social Login Buttons (Google & GitHub) ─────────────────────────── */
+.st-oauth-section {
+  margin-bottom: 16px;
+}
+
+.st-oauth-btn-row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.st-oauth-btn {
+  flex: 1 1 165px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 0.62rem 1rem;
+  background-color: #FFFFFF;
+  color: var(--sand-900);
+  border: 1px solid var(--sand-200);
+  border-radius: var(--st-radius);
+  font-family: var(--st-font);
+  font-size: 0.87rem;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+  box-shadow: 0 1px 2px rgba(60, 50, 40, 0.04);
+}
+
+.st-oauth-btn:hover {
+  border-color: var(--sand-400);
+  background-color: var(--canvas);
+  box-shadow: 0 2px 6px rgba(60, 50, 40, 0.08);
+}
+
+.st-oauth-btn:focus-visible {
+  outline: 2px solid var(--st-primary);
+  outline-offset: 2px;
+}
+
+.st-oauth-btn.is-unconfigured {
+  opacity: 0.65;
+  border-style: dashed;
+}
+
+.st-oauth-icon {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.st-oauth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 14px 0 6px;
+  color: var(--st-text-muted);
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-weight: 600;
+}
+
+.st-oauth-divider::before,
+.st-oauth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--sand-200);
 }
 
 .st-role-badge {

@@ -20,6 +20,9 @@ import {
   apiGetMe,
   apiForgotPassword,
   apiResetPassword,
+  apiGetOAuthProviders,
+  apiBootstrapOAuthSession,
+  getOAuthLoginURL,
   apiGetChatHistory,
   apiClearChatHistory,
   refreshAuthIfNeeded,
@@ -96,8 +99,32 @@ document.addEventListener("DOMContentLoaded", () => {
   const lastActivity = lastActivityStr ? parseInt(lastActivityStr, 10) : 0;
   const now = Date.now();
 
+  const initialUrlParams = new URLSearchParams(window.location.search);
+  const oauthStatusParam = initialUrlParams.get("oauth");
+  const oauthReasonParam = initialUrlParams.get("reason");
+  const initialPageParam = initialUrlParams.get("page");
+  if (oauthStatusParam) {
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete("oauth");
+    cleanUrl.searchParams.delete("reason");
+    window.history.replaceState({}, "", cleanUrl);
+  }
+
+  const OAUTH_ERROR_MESSAGES = {
+    access_denied: "Sign-in was canceled. Please try again when ready.",
+    invalid_state: "Sign-in session expired or could not be verified. Please try again.",
+    email_not_verified: "Your provider account must have a primary verified email address.",
+    not_configured: "This login provider is not configured on this server yet.",
+    account_disabled: "This account is deactivated. Please contact support.",
+    provider_error: "Could not complete sign-in with the provider. Please try again.",
+  };
+
   // Validate existing session token on load with the inactivity deadline
-  if (token) {
+  if (oauthStatusParam === "success") {
+    // Wait for cookie-based OAuth bootstrap before running initial protected-tab navigation.
+    isLoggedIn = false;
+    updateAuthUI();
+  } else if (token) {
     if (lastActivity && (now - lastActivity > INACTIVITY_TIMEOUT_MS)) {
       console.warn("⏱️ Stored session expired after prolonged inactivity. Clearing credentials.");
       clearAuthToken();
@@ -376,6 +403,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const formModalSignup = document.getElementById("modal-form-signup");
   const formModalForgot = document.getElementById("modal-form-forgot");
   const formModalReset = document.getElementById("modal-form-reset");
+  const modalOAuthSection = document.getElementById("modal-oauth-section");
 
   function setAuthModalView(view) {
     [formModalLogin, formModalSignup, formModalForgot].forEach((f) => {
@@ -384,6 +412,10 @@ document.addEventListener("DOMContentLoaded", () => {
     [tabModalLogin, tabModalSignup, tabModalForgot].forEach((t) => {
       if (t) t.classList.remove("is-active");
     });
+
+    if (modalOAuthSection) {
+      modalOAuthSection.style.display = (view === "login" || view === "signup") ? "block" : "none";
+    }
 
     if (view === "login") {
       if (formModalLogin) formModalLogin.style.display = "block";
@@ -801,6 +833,104 @@ document.addEventListener("DOMContentLoaded", () => {
   renderAgentChatHistory();
   window.addEventListener("portfolio:thread_switched", renderAgentChatHistory);
 
+  function safeAvatarUrl(raw) {
+    if (typeof raw !== "string") return "";
+    const cleaned = raw.trim();
+    if (!cleaned || cleaned.length > 1024 || /[\s\u0000-\u001f\u007f]/.test(cleaned)) return "";
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) {
+        return "";
+      }
+      return cleaned;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function applyAvatar(el, avatarUrl, initials) {
+    if (!el) return;
+    const safeUrl = safeAvatarUrl(avatarUrl);
+    el.textContent = "";
+    if (!safeUrl) {
+      el.textContent = initials;
+      return;
+    }
+    const img = document.createElement("img");
+    img.src = safeUrl;
+    img.alt = "";
+    img.referrerPolicy = "no-referrer";
+    img.className = "st-user-avatar-img";
+    img.addEventListener("error", () => {
+      el.textContent = initials;
+    }, { once: true });
+    el.appendChild(img);
+  }
+
+  // OAuth Provider Discovery & Button Wiring (non-blocking)
+  let oauthProviders = null;
+  let oauthProvidersPromise = null;
+
+  function applyOAuthProviderState(state) {
+    oauthProviders = state;
+    document.querySelectorAll("[data-oauth-provider]").forEach((btn) => {
+      const provider = btn.getAttribute("data-oauth-provider");
+      const label = provider === "github" ? "GitHub" : "Google";
+      const enabled = Boolean(state && state[provider]);
+      btn.setAttribute("data-configured", enabled ? "true" : "false");
+      btn.classList.toggle("is-unconfigured", !enabled);
+      btn.title = enabled
+        ? `Continue with ${label}`
+        : `${label} login is not configured on this server yet`;
+    });
+  }
+
+  function ensureOAuthProviders() {
+    if (!oauthProvidersPromise) {
+      oauthProvidersPromise = apiGetOAuthProviders()
+        .then((state) => {
+          applyOAuthProviderState(state);
+          return state;
+        })
+        .catch(() => {
+          // Allow retry on transient cold-start/network errors instead of latching false.
+          oauthProvidersPromise = null;
+          return null;
+        });
+    }
+    return oauthProvidersPromise;
+  }
+
+  ensureOAuthProviders();
+
+  function getOAuthNextPage() {
+    if (redirectAfterLogin) {
+      return redirectAfterLogin.replace("tab-", "");
+    }
+    const current = new URLSearchParams(window.location.search).get("page");
+    if (current && current !== "login") {
+      return current.toLowerCase();
+    }
+    return "home";
+  }
+
+  document.querySelectorAll("[data-oauth-provider]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const provider = btn.getAttribute("data-oauth-provider");
+      const label = provider === "github" ? "GitHub" : "Google";
+      const state = oauthProviders || (await ensureOAuthProviders());
+      if (!state) {
+        showToast(`Could not check ${label} login availability right now. Please try again.`, "error");
+        return;
+      }
+      if (!state[provider]) {
+        showToast(`${label} login is not configured on this server yet. Use email & password or set the OAuth environment variables.`, "info");
+        return;
+      }
+      window.location.href = getOAuthLoginURL(provider, getOAuthNextPage());
+    });
+  });
+
   // ───────────────────────────────────────────────────────────────────────────
   // Reactive Authentication State UI Updater
   // ───────────────────────────────────────────────────────────────────────────
@@ -810,6 +940,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const demoBanner = document.getElementById("auth-demo-banner");
     const loginContainer = document.getElementById("auth-login-container");
     const signupContainer = document.getElementById("auth-signup-container");
+    const tabOAuthSection = document.getElementById("tab-oauth-section");
     const userNameEl = document.getElementById("logged-in-name");
     const userEmailEl = document.getElementById("logged-in-email");
     const userRoleEl = document.getElementById("logged-in-role");
@@ -832,12 +963,13 @@ document.addEventListener("DOMContentLoaded", () => {
       if (topUserArea) {
         topUserArea.innerHTML = `
           <div class="st-user-pill" id="top-user-pill-btn" title="Click to view profile & account details" style="cursor: pointer;">
-            <span class="st-user-avatar">${escapeHtml(initials)}</span>
+            <span class="st-user-avatar" id="top-user-avatar"></span>
             <span>${escapeHtml(userLabel)}</span>
             <span class="st-role-badge ${isAdmin ? 'st-role-admin' : 'st-role-user'}">${escapeHtml(role)}</span>
           </div>
           <button class="st-session-btn" id="top-btn-logout" type="button" title="Sign Out">Sign Out</button>
         `;
+        applyAvatar(document.getElementById("top-user-avatar"), currentUser.avatar_url, initials);
         document.getElementById("top-btn-logout")?.addEventListener("click", (e) => {
           e.stopPropagation();
           e.preventDefault();
@@ -855,7 +987,7 @@ document.addEventListener("DOMContentLoaded", () => {
         authContainer.innerHTML = `
           <div class="st-sidebar-user-card" id="sidebar-user-card-btn" style="cursor: pointer;">
             <div class="st-sidebar-user-header">
-              <div class="st-user-avatar">${escapeHtml(initials)}</div>
+              <div class="st-user-avatar" id="sidebar-user-avatar"></div>
               <div class="st-sidebar-user-details">
                 <div class="st-sidebar-user-name" title="${escapeHtml(userLabel)}">${escapeHtml(userLabel)}</div>
                 <div class="st-sidebar-user-email" title="${escapeHtml(currentUser.email)}">${escapeHtml(currentUser.email)}</div>
@@ -865,6 +997,7 @@ document.addEventListener("DOMContentLoaded", () => {
             <button class="st-auth-btn" id="btn-logout" type="button" style="width: 100%; justify-content: center; font-size: 0.82rem; margin-top: 4px;">Log Out</button>
           </div>
         `;
+        applyAvatar(document.getElementById("sidebar-user-avatar"), currentUser.avatar_url, initials);
         document.getElementById("btn-logout")?.addEventListener("click", (e) => {
           e.stopPropagation();
           e.preventDefault();
@@ -882,11 +1015,12 @@ document.addEventListener("DOMContentLoaded", () => {
       // 3. Update Login Tab
       if (loggedInContainer) loggedInContainer.style.display = "block";
       if (demoBanner) demoBanner.style.display = "none";
+      if (tabOAuthSection) tabOAuthSection.style.display = "none";
       if (loginContainer) loginContainer.style.display = "none";
       if (signupContainer) signupContainer.style.display = "none";
       if (userNameEl) userNameEl.textContent = userLabel;
       if (userEmailEl) userEmailEl.textContent = currentUser.email;
-      if (userAvatarEl) userAvatarEl.textContent = initials;
+      applyAvatar(userAvatarEl, currentUser.avatar_url, initials);
       if (userRoleEl) {
         userRoleEl.textContent = role.toUpperCase();
         userRoleEl.className = `st-role-badge ${isAdmin ? 'st-role-admin' : 'st-role-user'}`;
@@ -928,6 +1062,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // 3. Update Login Tab
       if (loggedInContainer) loggedInContainer.style.display = "none";
       if (demoBanner) demoBanner.style.display = "none";
+      if (tabOAuthSection) tabOAuthSection.style.display = "block";
       if (loginContainer) loginContainer.style.display = "block";
       if (signupContainer) signupContainer.style.display = "none";
     }
@@ -1067,34 +1202,65 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Handle URL query parameter (?page=...) on initial load
-  const urlParams = new URLSearchParams(window.location.search);
-  const pageParam = urlParams.get("page");
-  if (pageParam) {
-    const tabMap = {
-      Home: { id: "tab-home", img: "boom" },
-      home: { id: "tab-home", img: "boom" },
-      stockscreener: { id: "tab-stock", img: "stock" },
-      stock: { id: "tab-stock", img: "stock" },
-      newsqa: { id: "tab-harry", img: "harry" },
-      harry: { id: "tab-harry", img: "harry" },
-      tourAgent: { id: "tab-tour", img: "tour" },
-      tour: { id: "tab-tour", img: "tour" },
-      voiceAgent: { id: "tab-voice", img: "voice" },
-      voice: { id: "tab-voice", img: "voice" },
-      yolologo: { id: "tab-yolo", img: "yolo" },
-      yolo: { id: "tab-yolo", img: "yolo" },
-      image_classifer: { id: "tab-classifier", img: "classifier" },
-      classifier: { id: "tab-classifier", img: "classifier" },
-      clusterplay: { id: "tab-cluster", img: "cluster" },
-      cluster: { id: "tab-cluster", img: "cluster" },
-      Social: { id: "tab-social", img: "boom" },
-      social: { id: "tab-social", img: "boom" },
-      login: { id: "tab-login", img: "boom" },
-    };
-    if (tabMap[pageParam]) {
-      navigateToTab(tabMap[pageParam].id, tabMap[pageParam].img);
+  // Handle URL query parameter (?page=...) and OAuth redirect handoff cleanly
+  const tabMap = {
+    Home: { id: "tab-home", img: "boom" },
+    home: { id: "tab-home", img: "boom" },
+    stockscreener: { id: "tab-stock", img: "stock" },
+    stock: { id: "tab-stock", img: "stock" },
+    newsqa: { id: "tab-harry", img: "harry" },
+    harry: { id: "tab-harry", img: "harry" },
+    tourAgent: { id: "tab-tour", img: "tour" },
+    tour: { id: "tab-tour", img: "tour" },
+    voiceAgent: { id: "tab-voice", img: "voice" },
+    voice: { id: "tab-voice", img: "voice" },
+    yolologo: { id: "tab-yolo", img: "yolo" },
+    yolo: { id: "tab-yolo", img: "yolo" },
+    image_classifer: { id: "tab-classifier", img: "classifier" },
+    classifier: { id: "tab-classifier", img: "classifier" },
+    clusterplay: { id: "tab-cluster", img: "cluster" },
+    cluster: { id: "tab-cluster", img: "cluster" },
+    Social: { id: "tab-social", img: "boom" },
+    social: { id: "tab-social", img: "boom" },
+    login: { id: "tab-login", img: "boom" },
+  };
+
+  function applyInitialPageNavigation(targetPage) {
+    if (targetPage && tabMap[targetPage]) {
+      navigateToTab(tabMap[targetPage].id, tabMap[targetPage].img);
     }
+  }
+
+  if (oauthStatusParam === "success") {
+    apiBootstrapOAuthSession()
+      .then((res) => {
+        token = res.access_token;
+        currentUser = res.user;
+        isLoggedIn = true;
+        recordUserActivity();
+        updateAuthUI();
+        closeAllModals();
+        showToast(`Welcome, ${currentUser.full_name || currentUser.email}!`, "success");
+        const dest = initialPageParam && initialPageParam !== "login" ? initialPageParam : "home";
+        applyInitialPageNavigation(dest);
+      })
+      .catch((err) => {
+        console.error("OAuth session bootstrap failed:", err);
+        isLoggedIn = false;
+        updateAuthUI();
+        openModal("auth-modal");
+        setAuthModalView("login");
+        showToast("Could not finish sign-in. Please allow cookies and try again.", "error");
+      });
+  } else if (oauthStatusParam === "error") {
+    const safeMsg = Object.hasOwn(OAUTH_ERROR_MESSAGES, oauthReasonParam || "")
+      ? OAUTH_ERROR_MESSAGES[oauthReasonParam]
+      : OAUTH_ERROR_MESSAGES.provider_error;
+    openModal("auth-modal");
+    setAuthModalView("login");
+    showToast(safeMsg, "error");
+  } else {
+    applyInitialPageNavigation(initialPageParam);
   }
 
   // Internal tab link handler

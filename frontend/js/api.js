@@ -181,6 +181,7 @@ export async function fetchAPI(endpoint, options = {}) {
                           endpoint.includes("/auth/signup") ||
                           endpoint.includes("/auth/forgot-password") ||
                           endpoint.includes("/auth/reset-password") ||
+                          endpoint.includes("/auth/oauth/providers") ||
                           endpoint.includes("/voice") ||
                           endpoint.includes("/portfolio") ||
                           endpoint.includes("/stock") ||
@@ -604,6 +605,56 @@ export async function apiResetPassword(token, newPassword) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token: token.trim(), new_password: newPassword }),
   });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// OAuth 2.0 Social Login (Google & GitHub)
+// ─────────────────────────────────────────────────────────────────────────────
+export function getOAuthLoginURL(provider, nextPage = "home") {
+  const base = getAPIBase();
+  const cleanProvider = encodeURIComponent(String(provider || "").trim().toLowerCase());
+  const cleanNext = encodeURIComponent(String(nextPage || "home").trim().toLowerCase());
+  return `${base}/auth/oauth/${cleanProvider}/login?next=${cleanNext}`;
+}
+
+export async function apiGetOAuthProviders() {
+  const data = await fetchAPI("/auth/oauth/providers", { method: "GET" });
+  return {
+    google: Boolean(data?.google),
+    github: Boolean(data?.github),
+  };
+}
+
+/**
+ * Bootstraps localStorage JWT + user profile from the httpOnly access_token cookie
+ * set by /api/auth/oauth/{provider}/callback without triggering missing-token errors.
+ */
+export async function apiBootstrapOAuthSession() {
+  const base = getAPIBase();
+  const response = await fetch(`${base}/auth/refresh`, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    credentials: "include",
+  });
+  if (!response.ok) {
+    let errDetail = response.statusText;
+    try {
+      const errJson = await response.json();
+      errDetail = errJson.detail || errJson.message || errDetail;
+    } catch (_) {}
+    const error = new Error(`OAuth session bootstrap failed (${response.status}): ${errDetail}`);
+    error.status = response.status;
+    throw error;
+  }
+  const data = await response.json();
+  if (data.access_token) {
+    setAuthToken(data.access_token);
+    if (data.user) setAuthUser(data.user);
+    try {
+      localStorage.setItem("portfolio_last_activity", Date.now().toString());
+    } catch (_) {}
+  }
+  return data;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

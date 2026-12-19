@@ -54,12 +54,13 @@ def _reset_memory_state() -> None:
     chatdb.db_manager._in_memory_chat_history.clear()
     chatdb.db_manager._in_memory_thread_owners.clear()
     authdb.auth_db_manager._in_memory_users.clear()
+    authdb.auth_db_manager._in_memory_oauth_accounts.clear()
     authdb.auth_db_manager._in_memory_blacklist.clear()
     authdb.auth_db_manager._in_memory_reset_tokens.clear()
     ratelimit._BUCKETS.clear()
     chatdb.db_manager._is_in_memory = True
     authdb.auth_db_manager._initialized = True
-    authdb.auth_db_manager._in_memory = True
+    authdb.auth_db_manager._is_in_memory = True
 
 
 @pytest.fixture(autouse=True)
