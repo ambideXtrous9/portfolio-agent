@@ -78,7 +78,252 @@ VERCEL_SCAN_BUDGET_SECONDS = 32.0
 LOCAL_SCAN_BUDGET_SECONDS = 50.0
 
 _analysis_cache: Dict[str, Dict[str, Any]] = {}
-_ANALYSIS_CACHE_TTL = 900  # 15 minutes TTL for full company analysis
+_live_info_cache: Dict[str, Dict[str, Any]] = {}
+_ANALYSIS_CACHE_TTL = 900  # 15 minutes TTL for full company analysis & live info
+LIVE_INFO_MAX_WORKERS = 16
+LIVE_INFO_VERCEL_BUDGET_SECONDS = 12.0
+LIVE_INFO_LOCAL_BUDGET_SECONDS = 25.0
+LIVE_INFO_MAX_CANDIDATES_MULTIBAGGER = 60
+LIVE_INFO_MAX_CANDIDATES_DEFAULT = 40
+
+
+def _to_finite_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if np.isnan(f) or np.isinf(f):
+        return None
+    return f
+
+
+def _normalize_yahoo_debt_to_equity(raw: Any) -> Optional[float]:
+    """Yahoo Finance always reports debtToEquity as a percentage (e.g. 2.784 -> 0.03)."""
+    val = _to_finite_float(raw)
+    if val is None:
+        return None
+    return round(val / 100.0, 2)
+
+
+def _fmt_price(val: Optional[float]) -> str:
+    return f"₹{val:,.2f}" if val is not None and val > 0 else "N/A"
+
+
+def _fmt_eps(val: Optional[float]) -> str:
+    return f"₹{val:.2f}" if val is not None else "N/A"
+
+
+def _fmt_ratio(val: Optional[float]) -> str:
+    return f"{val:.2f}" if val is not None else "N/A"
+
+
+def _fmt_pct(val: Optional[float]) -> str:
+    return f"{val * 100:.2f}%" if val is not None else "N/A"
+
+
+def _fmt_mcap_cr(val_cr: Optional[float]) -> str:
+    return f"₹{val_cr:,.0f} Cr" if val_cr is not None and val_cr > 0 else "N/A"
+
+
+def _build_fundamentals_snapshot(
+    info: Optional[Dict[str, Any]],
+    cache_item: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Canonical single-source fundamentals resolver shared by /scan and /analysis.
+
+    Prefers live yfinance info field-by-field (explicit None checks, never falsy-0),
+    falling back to the cached fundamentals entry only when live info lacks that field.
+    """
+    live = info or {}
+    cached = cache_item or {}
+
+    def _pick_live_or_cache(live_key: str, cache_key: str, ndigits: int = 4) -> Optional[float]:
+        lv = _to_finite_float(live.get(live_key))
+        if lv is not None:
+            return round(lv, ndigits)
+        cv = _to_finite_float(cached.get(cache_key))
+        if cv is not None:
+            return round(cv, ndigits)
+        return None
+
+    # Current price: prefer positive live quote fields before cached price
+    curr_price: Optional[float] = None
+    for pk in ("currentPrice", "regularMarketPrice", "previousClose"):
+        pv = _to_finite_float(live.get(pk))
+        if pv is not None and pv > 0:
+            curr_price = round(pv, 2)
+            break
+    if curr_price is None:
+        cp = _to_finite_float(cached.get("current_price"))
+        if cp is not None and cp > 0:
+            curr_price = round(cp, 2)
+
+    # Market cap in Cr
+    mcap_live = _to_finite_float(live.get("marketCap"))
+    if mcap_live is not None and mcap_live > 0:
+        market_cap_cr: Optional[float] = round(mcap_live / 1e7, 1)
+    else:
+        mc_cached = _to_finite_float(cached.get("market_cap"))
+        market_cap_cr = round(mc_cached, 1) if (mc_cached is not None and mc_cached > 0) else None
+
+    eps = _pick_live_or_cache("trailingEps", "eps", ndigits=2)
+
+    # P/E: do not leak stale cached P/E when live info reports non-positive EPS
+    pe_live = _to_finite_float(live.get("trailingPE"))
+    if pe_live is not None and pe_live > 0:
+        pe: Optional[float] = round(pe_live, 2)
+    elif eps is not None and eps <= 0:
+        pe = None
+    else:
+        pe_cached = _to_finite_float(cached.get("pe"))
+        pe = round(pe_cached, 2) if (pe_cached is not None and pe_cached > 0) else None
+
+    # Debt/Equity: live Yahoo value is a percentage; cache stores normalized ratio
+    de_live = _normalize_yahoo_debt_to_equity(live.get("debtToEquity"))
+    if de_live is not None:
+        debt_to_equity: Optional[float] = de_live
+    else:
+        de_cached = _to_finite_float(cached.get("debt_to_equity"))
+        debt_to_equity = round(de_cached, 2) if de_cached is not None else None
+
+    return {
+        "current_price": curr_price,
+        "market_cap_cr": market_cap_cr,
+        "eps": eps,
+        "pe": pe,
+        "peg_ratio": _pick_live_or_cache("pegRatio", "peg_ratio", ndigits=2),
+        "debt_to_equity": debt_to_equity,
+        "current_ratio": _pick_live_or_cache("currentRatio", "current_ratio", ndigits=2),
+        "roe": _pick_live_or_cache("returnOnEquity", "roe", ndigits=4),
+        "revenue_growth": _pick_live_or_cache("revenueGrowth", "revenue_growth", ndigits=4),
+        "earnings_growth": _pick_live_or_cache("earningsGrowth", "earnings_growth", ndigits=4),
+        "ebitda_margin": _pick_live_or_cache("ebitdaMargins", "ebitda_margin", ndigits=4),
+        "net_margin": _pick_live_or_cache("profitMargins", "net_margin", ndigits=4),
+    }
+
+
+def evaluate_multibagger_checks(snap: Dict[str, Any]) -> tuple[Dict[str, bool], List[str], int]:
+    """Single source of truth for the 9-parameter multibagger criteria."""
+    rev_g = snap.get("revenue_growth")
+    earn_g = snap.get("earnings_growth")
+    ebitda = snap.get("ebitda_margin")
+    net_m = snap.get("net_margin")
+    pe = snap.get("pe")
+    peg = snap.get("peg_ratio")
+    de = snap.get("debt_to_equity")
+    roe = snap.get("roe")
+    cr = snap.get("current_ratio")
+
+    checks = {
+        "Revenue Growth": rev_g is not None and rev_g >= 0.20,
+        "Earnings Growth": earn_g is not None and earn_g >= 0.25,
+        "EBITDA Margin": ebitda is not None and ebitda >= 0.15,
+        "Net Margin": net_m is not None and net_m >= 0.12,
+        "P/E (TTM)": pe is not None and 0 < pe <= 25,
+        "PEG Ratio": peg is not None and 0 < peg <= 1.0,
+        "Debt/Equity": de is not None and 0 <= de <= 0.5,
+        "ROE": roe is not None and roe >= 0.15,
+        "Current Ratio": cr is not None and cr >= 1.5,
+    }
+    greens = [k for k, v in checks.items() if v]
+    return checks, greens, len(greens)
+
+
+def _get_cached_live_info(sym: str) -> Optional[Dict[str, Any]]:
+    entry = _live_info_cache.get(sym)
+    if entry and (time.time() - entry["time"] < _ANALYSIS_CACHE_TTL):
+        return entry["data"]
+    return None
+
+
+def _store_live_info(sym: str, info: Dict[str, Any]) -> None:
+    if not info:
+        return
+    _live_info_cache[sym] = {"time": time.time(), "data": info}
+    # Invalidate any older analysis snapshot so next click reflects the exact same live info.
+    _analysis_cache.pop(sym, None)
+
+
+def _fetch_single_live_info(sym: str) -> Optional[Dict[str, Any]]:
+    import yfinance as yf
+
+    try:
+        info = yf.Ticker(sym).info or {}
+        if isinstance(info, dict) and info:
+            return info
+    except Exception:
+        pass
+    return None
+
+
+async def _fetch_live_info_batch(
+    symbols: List[str],
+    budget_seconds: Optional[float] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Fetches yfinance .info dicts with shared TTL cache and strict wall-clock deadline."""
+    import asyncio
+    import concurrent.futures
+
+    unique_symbols = list(dict.fromkeys(symbols))
+    result: Dict[str, Dict[str, Any]] = {}
+    missing: List[str] = []
+
+    for sym in unique_symbols:
+        cached = _get_cached_live_info(sym)
+        if cached is not None:
+            result[sym] = cached
+        else:
+            missing.append(sym)
+
+    if not missing:
+        return result
+
+    budget = (
+        budget_seconds
+        if budget_seconds is not None
+        else (LIVE_INFO_VERCEL_BUDGET_SECONDS if os.getenv("VERCEL") else LIVE_INFO_LOCAL_BUDGET_SECONDS)
+    )
+    if budget <= 0.05:
+        return result
+
+    def _run_batch() -> Dict[str, Dict[str, Any]]:
+        fetched: Dict[str, Dict[str, Any]] = {}
+        workers = max(1, min(LIVE_INFO_MAX_WORKERS, len(missing)))
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        try:
+            future_to_sym = {executor.submit(_fetch_single_live_info, sym): sym for sym in missing}
+            done, _not_done = concurrent.futures.wait(future_to_sym.keys(), timeout=budget)
+            for fut in done:
+                sym = future_to_sym[fut]
+                try:
+                    info = fut.result(timeout=0)
+                    if info:
+                        fetched[sym] = info
+                except Exception:
+                    continue
+        finally:
+            # Never block on slow Yahoo sockets after deadline expires.
+            executor.shutdown(wait=False, cancel_futures=True)
+        return fetched
+
+    fetched = await asyncio.to_thread(_run_batch)
+    for sym, info in fetched.items():
+        _store_live_info(sym, info)
+        result[sym] = info
+    return result
+
+
+def _summarize_data_sources(rows: List[Dict[str, Any]]) -> tuple[str, int]:
+    if not rows:
+        return "cache", 0
+    cached_count = sum(1 for r in rows if r.get("_data_source") != "live")
+    if cached_count == 0:
+        return "live", 0
+    if cached_count == len(rows):
+        return "cache", cached_count
+    return "mixed", cached_count
 
 
 def _extract_symbol_df(data: Any, sym: str, chunk_len: int) -> Optional[pd.DataFrame]:
@@ -292,29 +537,8 @@ async def scan_stocks(
             if not item:
                 continue
 
-            rev_g = item.get("revenue_growth")
-            earn_g = item.get("earnings_growth")
-            ebitda = item.get("ebitda_margin")
-            net_m = item.get("net_margin")
-            pe = item.get("pe")
-            peg = item.get("peg_ratio")
-            de = item.get("debt_to_equity")
-            roe = item.get("roe")
-            cr = item.get("current_ratio")
-
-            checks = {
-                "Revenue Growth": rev_g is not None and rev_g >= 0.20,
-                "Earnings Growth": earn_g is not None and earn_g >= 0.25,
-                "EBITDA Margin": ebitda is not None and ebitda >= 0.15,
-                "Net Margin": net_m is not None and net_m >= 0.12,
-                "P/E (TTM)": pe is not None and 0 < pe <= 25,
-                "PEG Ratio": peg is not None and 0 < peg <= 1.0,
-                "Debt/Equity": de is not None and de <= 0.5,
-                "ROE": roe is not None and roe >= 0.15,
-                "Current Ratio": cr is not None and cr >= 1.5,
-            }
-            green_greens = [k for k, v in checks.items() if v]
-            green_count = len(green_greens)
+            prelim_snap = _build_fundamentals_snapshot(None, item)
+            _checks, green_greens, green_count = evaluate_multibagger_checks(prelim_snap)
 
             if green_count >= min_green:
                 qualifying_symbols.append(sym)
@@ -322,12 +546,8 @@ async def scan_stocks(
                     "item": item,
                     "green_count": green_count,
                     "green_greens": green_greens,
-                    "pe": pe,
-                    "de": de,
-                    "roe": roe,
-                    "ebitda": ebitda,
-                    "net_m": net_m,
-                    "current_price": item.get("current_price"),
+                    "pe": prelim_snap["pe"],
+                    "roe": prelim_snap["roe"],
                 }
 
         # Check technical triggers if requested
@@ -339,12 +559,11 @@ async def scan_stocks(
             except Exception as e:
                 print(f"Market download error for multibagger: {e}")
 
+        # Pre-filter by technical triggers first (so live info enrichment only hits surviving rows)
+        tech_matched: List[tuple[str, str]] = []
         for sym in qualifying_symbols:
-            meta = stock_meta[sym]
-            item = meta["item"]
             is_bull = False
             is_vol_break = False
-            tech_price = None
 
             if market_data is not None:
                 try:
@@ -354,7 +573,6 @@ async def scan_stocks(
                         opens = stock_df["Open"].dropna()
                         volumes = stock_df["Volume"].dropna()
                         if len(closes) >= 4 and len(opens) >= 4 and len(volumes) >= 4:
-                            tech_price = round(float(closes.iloc[-1]), 2)
                             avg_vol = float(volumes.tail(20).mean()) if len(volumes) >= 20 else float(volumes.mean())
 
                             # Check last 2 sessions for candlestick / volume trigger
@@ -391,38 +609,59 @@ async def scan_stocks(
                 signals.append("Volume Breakout 🚀")
             if not signals:
                 signals.append("Multibagger 💎")
-            signal_str = " + ".join(signals)
+            tech_matched.append((sym, " + ".join(signals)))
 
-            curr_price = tech_price or meta["current_price"]
-            price_display = f"₹{curr_price:,.2f}" if curr_price else "N/A"
-            roe_display = f"{meta['roe'] * 100:.1f}%" if meta["roe"] is not None else "N/A"
-            de_display = f"{meta['de']:.2f}" if meta["de"] is not None else "N/A"
-            pe_display = f"{meta['pe']:.1f}" if meta["pe"] is not None else "N/A"
+        # Rank preliminarily and live-enrich only the top window so Vercel stays fast
+        tech_matched.sort(
+            key=lambda pair: (
+                stock_meta[pair[0]]["green_count"],
+                stock_meta[pair[0]]["roe"] if stock_meta[pair[0]]["roe"] is not None else -999.0,
+                -(stock_meta[pair[0]]["pe"] if stock_meta[pair[0]]["pe"] is not None else 9999.0),
+            ),
+            reverse=True,
+        )
+        enrich_cap = min(len(tech_matched), max(limit + 10, limit), LIVE_INFO_MAX_CANDIDATES_MULTIBAGGER)
+        to_enrich = [sym for sym, _sig in tech_matched[:enrich_cap]]
+        live_infos = await _fetch_live_info_batch(to_enrich) if to_enrich else {}
+
+        for sym, signal_str in tech_matched[:enrich_cap]:
+            meta = stock_meta[sym]
+            item = meta["item"]
+            live_info = live_infos.get(sym)
+            snap = _build_fundamentals_snapshot(live_info, item)
+            _checks, green_greens, green_count = evaluate_multibagger_checks(snap)
+            if green_count < min_green:
+                continue
 
             results.append({
                 "Symbol": sym,
                 "Company Name": symbol_to_name.get(sym, sym),
-                "Score": f"{meta['green_count']}/9 Green 🟢",
-                "Green Parameters": ", ".join(meta["green_greens"]),
-                "Current Price": price_display,
-                "P/E": pe_display,
-                "Debt/Equity": de_display,
-                "ROE": roe_display,
+                "Score": f"{green_count}/9 Green 🟢",
+                "Green Parameters": ", ".join(green_greens),
+                "Current Price": _fmt_price(snap["current_price"]),
+                "P/E": _fmt_ratio(snap["pe"]),
+                "Debt/Equity": _fmt_ratio(snap["debt_to_equity"]),
+                "ROE": _fmt_pct(snap["roe"]),
                 "Signals": signal_str,
-                "_raw_score": meta["green_count"],
-                "_raw_roe": meta["roe"] or 0,
-                "_raw_pe": meta["pe"] or 9999,
-                "_raw_mcap": item.get("market_cap") or 0,
+                "_raw_score": green_count,
+                "_raw_roe": snap["roe"] if snap["roe"] is not None else -999.0,
+                "_raw_pe": snap["pe"] if snap["pe"] is not None else 9999.0,
+                "_raw_mcap": snap["market_cap_cr"] or 0.0,
+                "_data_source": "live" if live_info else "cache",
             })
 
-        results.sort(key=lambda x: (x.get("_raw_score", 0), x.get("_raw_roe", 0), -x.get("_raw_pe", 9999)), reverse=True)
+        results.sort(key=lambda x: (x.get("_raw_score", 0), x.get("_raw_roe", -999.0), -x.get("_raw_pe", 9999.0)), reverse=True)
+        top_results = results[:limit]
+        data_source, cached_fallback_count = _summarize_data_sources(top_results)
         return StockScanResponse(
             universe=request.universe,
             mode="multibagger",
             total_scanned=total_scanned,
             matches_found=len(results),
             columns=columns,
-            stocks=results[:limit]
+            stocks=top_results,
+            data_source=data_source,
+            cached_fallback_count=cached_fallback_count,
         )
 
     # 1. VOLUME BREAKOUT
@@ -488,7 +727,9 @@ async def scan_stocks(
             total_scanned=total_scanned,
             matches_found=len(results),
             columns=columns,
-            stocks=results[:limit]
+            stocks=results[:limit],
+            data_source="live" if results else "cache",
+            cached_fallback_count=0,
         )
 
     # 2. HIGHEST EPS
@@ -496,64 +737,95 @@ async def scan_stocks(
         columns = ["Symbol", "Company Name", "EPS", "P/E", "Mkt Cap (Cr)"]
         results = []
         cache = get_fundamentals_cache()
+        prelim: List[tuple[str, float, Dict[str, Any]]] = []
         for sym in candidate_symbols:
             item = cache.get(sym)
-            if item and item.get("eps") is not None and item.get("eps") > 0:
-                eps = item["eps"]
-                pe = item.get("pe")
-                mcap = item.get("market_cap")
-                results.append({
-                    "Symbol": sym,
-                    "Company Name": symbol_to_name.get(sym, sym),
-                    "EPS": round(float(eps), 2),
-                    "P/E": round(float(pe), 2) if pe else "N/A",
-                    "Mkt Cap (Cr)": f"₹{mcap:,.1f}" if mcap else "N/A",
-                    "_raw_eps": float(eps)
-                })
+            eps_c = _to_finite_float(item.get("eps")) if item else None
+            if item and eps_c is not None and eps_c > 0:
+                prelim.append((sym, eps_c, item))
+
+        prelim.sort(key=lambda x: x[1], reverse=True)
+        enrich_cap = min(len(prelim), max(limit + 10, limit), LIVE_INFO_MAX_CANDIDATES_DEFAULT)
+        to_enrich = [sym for sym, _eps, _item in prelim[:enrich_cap]]
+        live_infos = await _fetch_live_info_batch(to_enrich) if to_enrich else {}
+
+        for sym, _eps_c, item in prelim[:enrich_cap]:
+            live_info = live_infos.get(sym)
+            snap = _build_fundamentals_snapshot(live_info, item)
+            if snap["eps"] is None or snap["eps"] <= 0:
+                continue
+            results.append({
+                "Symbol": sym,
+                "Company Name": symbol_to_name.get(sym, sym),
+                "EPS": _fmt_eps(snap["eps"]),
+                "P/E": _fmt_ratio(snap["pe"]),
+                "Mkt Cap (Cr)": _fmt_mcap_cr(snap["market_cap_cr"]),
+                "_raw_eps": snap["eps"],
+                "_data_source": "live" if live_info else "cache",
+            })
 
         results.sort(key=lambda x: x.get("_raw_eps", 0), reverse=True)
+        top_results = results[:limit]
+        data_source, cached_fallback_count = _summarize_data_sources(top_results)
         return StockScanResponse(
             universe=request.universe,
             mode="highest_eps",
             total_scanned=total_scanned,
             matches_found=len(results),
             columns=columns,
-            stocks=results[:limit]
+            stocks=top_results,
+            data_source=data_source,
+            cached_fallback_count=cached_fallback_count,
         )
 
-    # 3. LOW DEBT COMPANIES (Debt/Equity < 0.5)
+    # 3. LOW DEBT COMPANIES (0 <= Debt/Equity < 0.5)
     elif mode == "low_debt":
         columns = ["Symbol", "Company Name", "Debt/Equity", "Current Ratio", "P/E", "Mkt Cap (Cr)"]
         results = []
         cache = get_fundamentals_cache()
+        prelim_debt: List[tuple[str, float, float, Dict[str, Any]]] = []
         for sym in candidate_symbols:
             item = cache.get(sym)
-            if item and item.get("debt_to_equity") is not None:
-                de_norm = item["debt_to_equity"]
-                if de_norm < 0.5:
-                    cr = item.get("current_ratio")
-                    pe = item.get("pe")
-                    mcap = item.get("market_cap")
-                    mcap_val = float(mcap) if mcap else 0.0
-                    results.append({
-                        "Symbol": sym,
-                        "Company Name": symbol_to_name.get(sym, sym),
-                        "Debt/Equity": de_norm,
-                        "Current Ratio": round(float(cr), 2) if cr else "N/A",
-                        "P/E": round(float(pe), 2) if pe else "N/A",
-                        "Mkt Cap (Cr)": f"₹{mcap:,.1f}" if mcap else "N/A",
-                        "_raw_de": de_norm,
-                        "_raw_mcap": mcap_val
-                    })
+            de_c = _to_finite_float(item.get("debt_to_equity")) if item else None
+            if item and de_c is not None and 0 <= de_c < 0.5:
+                mcap_c = _to_finite_float(item.get("market_cap")) or 0.0
+                prelim_debt.append((sym, de_c, mcap_c, item))
+
+        prelim_debt.sort(key=lambda x: (x[1], -x[2]))
+        enrich_cap = min(len(prelim_debt), max(limit + 10, limit), LIVE_INFO_MAX_CANDIDATES_DEFAULT)
+        to_enrich = [sym for sym, _de, _mcap, _item in prelim_debt[:enrich_cap]]
+        live_infos = await _fetch_live_info_batch(to_enrich) if to_enrich else {}
+
+        for sym, _de_c, _mcap_c, item in prelim_debt[:enrich_cap]:
+            live_info = live_infos.get(sym)
+            snap = _build_fundamentals_snapshot(live_info, item)
+            de_norm = snap["debt_to_equity"]
+            if de_norm is None or de_norm < 0 or de_norm >= 0.5:
+                continue
+            results.append({
+                "Symbol": sym,
+                "Company Name": symbol_to_name.get(sym, sym),
+                "Debt/Equity": _fmt_ratio(de_norm),
+                "Current Ratio": _fmt_ratio(snap["current_ratio"]),
+                "P/E": _fmt_ratio(snap["pe"]),
+                "Mkt Cap (Cr)": _fmt_mcap_cr(snap["market_cap_cr"]),
+                "_raw_de": de_norm,
+                "_raw_mcap": snap["market_cap_cr"] or 0.0,
+                "_data_source": "live" if live_info else "cache",
+            })
 
         results.sort(key=lambda x: (x.get("_raw_de", 1.0), -x.get("_raw_mcap", 0.0)))
+        top_results = results[:limit]
+        data_source, cached_fallback_count = _summarize_data_sources(top_results)
         return StockScanResponse(
             universe=request.universe,
             mode="low_debt",
             total_scanned=total_scanned,
             matches_found=len(results),
             columns=columns,
-            stocks=results[:limit]
+            stocks=top_results,
+            data_source=data_source,
+            cached_fallback_count=cached_fallback_count,
         )
 
     # 4. BULLISH ENGULFING
@@ -617,7 +889,9 @@ async def scan_stocks(
             total_scanned=total_scanned,
             matches_found=len(results),
             columns=columns,
-            stocks=results[:limit]
+            stocks=results[:limit],
+            data_source="live" if results else "cache",
+            cached_fallback_count=0,
         )
 
     # 5. PROFIT JUMP 200%+
@@ -817,7 +1091,7 @@ def compute_technical_indicators(hist_df: pd.DataFrame) -> Dict[str, Any]:
         "SMA_50": _safe_round(latest["SMA_50"], 2, "N/A"),
         "SMA_100": _safe_round(latest["SMA_100"], 2, "N/A"),
         "SMA_200": _safe_round(latest["SMA_200"], 2, "N/A"),
-        "RSI": _safe_round(latest["RSI"], 2, 55.0),
+        "RSI": _safe_round(latest["RSI"], 2, 50.0),
         "MACD": _safe_round(latest["MACD"], 2, 0.0),
         "MACD_Signal": _safe_round(latest["MACD_Signal"], 2, 0.0),
         "MACD_Diff": _safe_round(latest["MACD_Diff"], 2, 0.0),
@@ -887,13 +1161,24 @@ async def get_stock_analysis(
     except Exception:
         pass
 
-    # 2. Fetch yfinance data safely (network I/O -> worker thread)
+    # 2. Reuse shared live info cache (populated by /scan) or fetch live from yfinance
     tick = yf.Ticker(sym)
-    try:
-        info = await asyncio.to_thread(lambda: tick.info or {})
-    except Exception as e:
-        print(f"yfinance info note for {sym}: {e}")
-        info = {}
+    cached_info = _get_cached_live_info(sym)
+    if cached_info is not None:
+        info = cached_info
+    else:
+        try:
+            info = await asyncio.to_thread(lambda: tick.info or {})
+        except Exception as e:
+            print(f"yfinance info note for {sym}: {e}")
+            info = {}
+        if isinstance(info, dict) and info:
+            _store_live_info(sym, info)
+        else:
+            info = {}
+
+    snap = _build_fundamentals_snapshot(info, cache_item)
+    has_primary_source = bool(info) or bool(cache_item)
 
     company_name = (
         (fundainfo.get("Company Name") if fundainfo else None)
@@ -903,14 +1188,14 @@ async def get_stock_analysis(
         or clean_sym
     )
 
-    curr_p = info.get("currentPrice") or info.get("previousClose") or cache_item.get("current_price") or 0.0
-    mcap_num = info.get("marketCap") or 0
-    if mcap_num:
-        mcap_str = f"₹{mcap_num / 1e7:,.0f} Cr"
-    elif cache_item.get("market_cap"):
-        mcap_str = f"₹{float(cache_item['market_cap']):,.0f} Cr"
+    curr_p = snap["current_price"] or 0.0
+    if snap["market_cap_cr"] is not None:
+        mcap_str = _fmt_mcap_cr(snap["market_cap_cr"])
+    elif not has_primary_source and fundainfo and fundainfo.get("Market Cap"):
+        mcap_str = fundainfo.get("Market Cap", "N/A")
     else:
-        mcap_str = fundainfo.get("Market Cap", "N/A") if fundainfo else "N/A"
+        mcap_str = "N/A"
+    mcap_num = (snap["market_cap_cr"] * 1e7) if snap["market_cap_cr"] is not None else 0
 
     sector = info.get("sector") or catalog_industry or "Diversified"
     industry = info.get("industry") or catalog_industry or "Equities"
@@ -920,19 +1205,30 @@ async def get_stock_analysis(
         or f"{company_name} ({sym}) is a publicly traded company listed on the National Stock Exchange of India in the {industry} sector."
     )
 
-    pe_num = info.get("trailingPE") or cache_item.get("pe")
-    pe_str = f"{float(pe_num):.2f}" if pe_num else (fundainfo.get("PE", "N/A") if fundainfo else "N/A")
+    pe_num = snap["pe"]
+    if pe_num is not None:
+        pe_str = _fmt_ratio(pe_num)
+    elif not has_primary_source and fundainfo and fundainfo.get("PE") and fundainfo.get("PE") != "N/A":
+        pe_str = str(fundainfo["PE"])
+    else:
+        pe_str = "N/A"
 
-    roe_num = info.get("returnOnEquity")
-    if roe_num is None and cache_item.get("roe") is not None:
-        roe_num = float(cache_item["roe"])
-    if roe_num is None and fundainfo and fundainfo.get("ROE"):
-        try:
-            roe_num = float(str(fundainfo["ROE"]).replace("%", "").strip()) / 100.0
-        except Exception:
-            roe_num = None
-    roe_str = f"{roe_num * 100:.2f}%" if roe_num is not None else "N/A"
-    roce_str = f"{fundainfo.get('ROCE')}%" if fundainfo and fundainfo.get("ROCE") else "N/A"
+    roe_num = snap["roe"]
+    if roe_num is not None:
+        roe_str = _fmt_pct(roe_num)
+    elif not has_primary_source and fundainfo and fundainfo.get("ROE") and fundainfo.get("ROE") != "N/A":
+        roe_fallback = _to_finite_float(str(fundainfo["ROE"]).replace("%", "").strip())
+        if roe_fallback is not None:
+            roe_num = round(roe_fallback / 100.0, 4)
+            roe_str = _fmt_pct(roe_num)
+        else:
+            roe_str = "N/A"
+    else:
+        roe_str = "N/A"
+
+    roce_raw = fundainfo.get("ROCE") if fundainfo else None
+    roce_num = _to_finite_float(str(roce_raw).replace("%", "").strip()) if roce_raw is not None else None
+    roce_str = f"{roce_num:.2f}%" if roce_num is not None else "N/A"
 
     day_low = info.get("dayLow", 0)
     day_high = info.get("dayHigh", 0)
@@ -967,6 +1263,13 @@ async def get_stock_analysis(
             )
             if not curr_p and candlestick_data.close:
                 curr_p = candlestick_data.close[-1]
+        # Match /scan's latest volume and 20-day avg volume instead of info's 3-month averageVolume
+        if "Volume" in hist.columns:
+            h_vols = hist["Volume"].dropna()
+            if len(h_vols) >= 1:
+                vol_str = f"{int(h_vols.iloc[-1]):,}"
+            if len(h_vols) >= 5:
+                avg_vol_str = f"{int(h_vols.tail(20).mean()):,}"
 
     # 4. Technical Indicators
     tech_indicators = compute_technical_indicators(hist)
@@ -1025,28 +1328,20 @@ async def get_stock_analysis(
         public_holding=compute_financial_status(series_dict.get("Public", []), is_public=True)
     )
 
-    # 6. Deep Dive Sections: Valuation, Financials, Growth, Multibagger
-    peg_num = info.get("pegRatio") if info.get("pegRatio") is not None else cache_item.get("peg_ratio")
-    de_raw = info.get("debtToEquity")
-    if de_raw is not None:
-        # yfinance debtToEquity is often reported as a percentage (e.g. 42.0 -> 0.42)
-        de_num = float(de_raw) / 100.0 if float(de_raw) > 5.0 else float(de_raw)
-    elif cache_item.get("debt_to_equity") is not None:
-        de_num = float(cache_item["debt_to_equity"])
-    else:
-        de_num = None
-
-    cr_num = info.get("currentRatio") if info.get("currentRatio") is not None else cache_item.get("current_ratio")
-    rev_g_num = info.get("revenueGrowth") if info.get("revenueGrowth") is not None else cache_item.get("revenue_growth")
-    earn_g_num = info.get("earningsGrowth") if info.get("earningsGrowth") is not None else cache_item.get("earnings_growth")
-    ebitda_m_num = info.get("ebitdaMargins") if info.get("ebitdaMargins") is not None else cache_item.get("ebitda_margin")
-    net_m_num = info.get("profitMargins") if info.get("profitMargins") is not None else cache_item.get("net_margin")
+    # 6. Deep Dive Sections: Valuation, Financials, Growth, Multibagger (from canonical snapshot)
+    peg_num = snap["peg_ratio"]
+    de_num = snap["debt_to_equity"]
+    cr_num = snap["current_ratio"]
+    rev_g_num = snap["revenue_growth"]
+    earn_g_num = snap["earnings_growth"]
+    ebitda_m_num = snap["ebitda_margin"]
+    net_m_num = snap["net_margin"]
     fcf_num = info.get("freeCashflow")
 
     valuation = {
         "P/E (TTM)": pe_str,
         "Forward P/E": f"{info.get('forwardPE', 0):.2f}" if info.get("forwardPE") else "N/A",
-        "PEG Ratio": f"{float(peg_num):.2f}" if peg_num is not None else "N/A",
+        "PEG Ratio": _fmt_ratio(peg_num),
         "Price/Book": f"{info.get('priceToBook', 0):.2f}" if info.get("priceToBook") else "N/A",
         "Price/Sales": f"{info.get('priceToSalesTrailing12Months', 0):.2f}" if info.get("priceToSalesTrailing12Months") else "N/A",
         "Price/FCF": f"{(mcap_num / fcf_num):.2f}" if (mcap_num and fcf_num and fcf_num > 0) else "N/A",
@@ -1064,8 +1359,8 @@ async def get_stock_analysis(
         "ROE": roe_str,
         "ROA": f"{float(roa_num) * 100:.2f}%" if roa_num is not None else "N/A",
         "ROIC": roce_str,
-        "Debt/Equity": f"{de_num:.2f}" if de_num is not None else "N/A",
-        "Current Ratio": f"{float(cr_num):.2f}" if cr_num is not None else "N/A",
+        "Debt/Equity": _fmt_ratio(de_num),
+        "Current Ratio": _fmt_ratio(cr_num),
         "Quick Ratio": f"{info.get('quickRatio', 0):.2f}" if info.get("quickRatio") else "N/A",
         "Interest Coverage": f"{info.get('interestCoverage', 0):.2f}" if info.get("interestCoverage") else "N/A",
         "Dividend Yield": f"{float(div_yield) * 100 if float(div_yield) < 1 else float(div_yield):.2f}%" if div_yield else "N/A",
@@ -1073,11 +1368,11 @@ async def get_stock_analysis(
     }
 
     growth = {
-        "Revenue Growth (YoY)": f"{float(rev_g_num) * 100:.2f}%" if rev_g_num is not None else "N/A",
-        "Earnings Growth (YoY)": f"{float(earn_g_num) * 100:.2f}%" if earn_g_num is not None else "N/A",
-        "EBITDA Margin": f"{float(ebitda_m_num) * 100:.2f}%" if ebitda_m_num is not None else "N/A",
+        "Revenue Growth (YoY)": _fmt_pct(rev_g_num),
+        "Earnings Growth (YoY)": _fmt_pct(earn_g_num),
+        "EBITDA Margin": _fmt_pct(ebitda_m_num),
         "Operating Margin": f"{info.get('operatingMargins', 0) * 100:.2f}%" if info.get("operatingMargins") else "N/A",
-        "Net Margin": f"{float(net_m_num) * 100:.2f}%" if net_m_num is not None else "N/A",
+        "Net Margin": _fmt_pct(net_m_num),
         "Free Cash Flow (Cr)": f"₹{fcf_num / 1e7:,.0f}" if fcf_num else "N/A",
         "FCF Growth (YoY)": f"₹{fcf_num / 1e7:,.0f} Cr" if fcf_num else "N/A",
     }
@@ -1085,7 +1380,7 @@ async def get_stock_analysis(
     multibagger = {
         "Earnings Growth (5Y Target)": "15-25%+",
         "Revenue Growth (YoY)": growth["Revenue Growth (YoY)"],
-        "Debt/Equity": f"{de_num:.2f} (Target: <0.5)" if de_num is not None else "< 0.5 Target",
+        "Debt/Equity": f"{_fmt_ratio(de_num)} (Target: <0.5)" if de_num is not None else "< 0.5 Target",
         "Free Cash Flow": "Positive" if (fcf_num or 0) > 0 else "Neutral",
         "Return on Equity (ROE)": f"{roe_str} (Target: >15-20%)",
         "P/E Ratio": f"{pe_str} (Target: <15-20)",
@@ -1093,15 +1388,16 @@ async def get_stock_analysis(
         "Net Margin": growth["Net Margin"],
     }
 
-    # EPS metrics from yfinance or local fundamentals cache
-    eps_ttm_val = info.get("trailingEps") if info.get("trailingEps") is not None else cache_item.get("eps")
-    eps_ttm = f"₹{float(eps_ttm_val):.2f}" if eps_ttm_val is not None else "N/A"
+    # EPS metrics from canonical snapshot
+    eps_ttm = _fmt_eps(snap["eps"])
 
-    eps_forward_val = info.get("forwardEps")
-    eps_forward = f"₹{float(eps_forward_val):.2f}" if eps_forward_val is not None else "N/A"
+    eps_forward_val = _to_finite_float(info.get("forwardEps"))
+    eps_forward = _fmt_eps(round(eps_forward_val, 2)) if eps_forward_val is not None else "N/A"
 
-    eps_growth_val = info.get("earningsQuarterlyGrowth") if info.get("earningsQuarterlyGrowth") is not None else earn_g_num
-    eps_growth = f"{float(eps_growth_val) * 100:.1f}%" if eps_growth_val is not None else "N/A"
+    eps_growth_val = _to_finite_float(info.get("earningsQuarterlyGrowth"))
+    if eps_growth_val is None:
+        eps_growth_val = earn_g_num
+    eps_growth = f"{eps_growth_val * 100:.1f}%" if eps_growth_val is not None else "N/A"
 
     # Key company executives
     company_officers: List[CompanyOfficer] = []
@@ -1112,87 +1408,80 @@ async def get_stock_analysis(
                 title=str(off.get("title", "Executive"))
             ))
 
-    # Multibagger potential analysis table (exact match to render_multibagger_tab in screener.py)
-    pe_eval = float(pe_num) if pe_num else 50.0
-    peg_eval = float(peg_num) if peg_num is not None else 2.0
-    de_eval = float(de_num) if de_num is not None else 1.0
-    cr_eval = float(cr_num) if cr_num is not None else 0.0
-    rev_g_eval = float(rev_g_num) if rev_g_num is not None else 0.0
-    earn_g_eval = float(earn_g_num) if earn_g_num is not None else 0.0
-    ebitda_eval = float(ebitda_m_num) if ebitda_m_num is not None else 0.0
-    net_m_eval = float(net_m_num) if net_m_num is not None else 0.0
+    # Multibagger potential analysis table (shares exact checks with /scan multibagger)
+    mb_checks, _mb_greens, _mb_count = evaluate_multibagger_checks(snap)
 
     multibagger_rows = [
         MultibaggerTableRow(
             parameter="Revenue Growth (YoY)",
             your_value=growth["Revenue Growth (YoY)"],
             target="25%+ sustained",
-            verdict="✅ Strong" if rev_g_eval >= 0.20 else "⚠️ Needs Improvement",
-            verdict_type="positive" if rev_g_eval >= 0.20 else "warning",
+            verdict="✅ Strong" if mb_checks["Revenue Growth"] else "⚠️ Needs Improvement",
+            verdict_type="positive" if mb_checks["Revenue Growth"] else "warning",
             why_it_matters="Top-line growth is the engine of future earnings"
         ),
         MultibaggerTableRow(
             parameter="Earnings Growth (YoY)",
             your_value=growth["Earnings Growth (YoY)"],
             target="30%+ sustained",
-            verdict="✅ Strong" if earn_g_eval >= 0.25 else "⚠️ Needs Improvement",
-            verdict_type="positive" if earn_g_eval >= 0.25 else "warning",
+            verdict="✅ Strong" if mb_checks["Earnings Growth"] else "⚠️ Needs Improvement",
+            verdict_type="positive" if mb_checks["Earnings Growth"] else "warning",
             why_it_matters="Shows operating leverage and margin expansion"
         ),
         MultibaggerTableRow(
             parameter="EBITDA Margin",
             your_value=growth["EBITDA Margin"],
             target="15%+ and rising",
-            verdict="✅ Strong" if ebitda_eval >= 0.15 else "⚠️ Needs Improvement",
-            verdict_type="positive" if ebitda_eval >= 0.15 else "warning",
+            verdict="✅ Strong" if mb_checks["EBITDA Margin"] else "⚠️ Needs Improvement",
+            verdict_type="positive" if mb_checks["EBITDA Margin"] else "warning",
             why_it_matters="High & scalable margins = profit compounding machine"
         ),
         MultibaggerTableRow(
             parameter="Net Margin",
             your_value=growth["Net Margin"],
             target="12%+ and rising",
-            verdict="✅ Strong" if net_m_eval >= 0.12 else "⚠️ Needs Improvement",
-            verdict_type="positive" if net_m_eval >= 0.12 else "warning",
+            verdict="✅ Strong" if mb_checks["Net Margin"] else "⚠️ Needs Improvement",
+            verdict_type="positive" if mb_checks["Net Margin"] else "warning",
             why_it_matters="Converts revenue into shareholder profit efficiently"
         ),
         MultibaggerTableRow(
             parameter="P/E (TTM)",
             your_value=pe_str,
             target="< 25 or PEG < 1.0",
-            verdict="✅ Good" if (0 < pe_eval <= 25) else "⚠️ High",
-            verdict_type="positive" if (0 < pe_eval <= 25) else "warning",
+            verdict="✅ Good" if mb_checks["P/E (TTM)"] else "⚠️ High",
+            verdict_type="positive" if mb_checks["P/E (TTM)"] else "warning",
             why_it_matters="Valuation multiple - lower is better"
         ),
         MultibaggerTableRow(
             parameter="PEG Ratio",
             your_value=valuation["PEG Ratio"],
             target="< 1.0",
-            verdict="✅ Good" if (0 < peg_eval <= 1.0) else "⚠️ High",
-            verdict_type="positive" if (0 < peg_eval <= 1.0) else "warning",
+            verdict="✅ Good" if mb_checks["PEG Ratio"] else "⚠️ High",
+            verdict_type="positive" if mb_checks["PEG Ratio"] else "warning",
             why_it_matters="Growth at reasonable price indicator"
         ),
         MultibaggerTableRow(
             parameter="Debt/Equity",
             your_value=financials["Debt/Equity"],
             target="<= 0.5",
-            verdict="✅ Good" if de_eval <= 0.5 else "⚠️ High",
-            verdict_type="positive" if de_eval <= 0.5 else "warning",
+            verdict="✅ Good" if mb_checks["Debt/Equity"] else "⚠️ High",
+            verdict_type="positive" if mb_checks["Debt/Equity"] else "warning",
             why_it_matters="Financial leverage and risk indicator"
         ),
         MultibaggerTableRow(
             parameter="Return on Equity (ROE)",
             your_value=roe_str,
             target=">= 20%",
-            verdict="✅ Strong" if (roe_num is not None and roe_num >= 0.15) else "⚠️ Needs Improvement",
-            verdict_type="positive" if (roe_num is not None and roe_num >= 0.15) else "warning",
+            verdict="✅ Strong" if mb_checks["ROE"] else "⚠️ Needs Improvement",
+            verdict_type="positive" if mb_checks["ROE"] else "warning",
             why_it_matters="Capital allocation efficiency and shareholder returns"
         ),
         MultibaggerTableRow(
             parameter="Current Ratio",
             your_value=financials["Current Ratio"],
             target=">= 1.5",
-            verdict="✅ Strong" if cr_eval >= 1.5 else "⚠️ Needs Improvement",
-            verdict_type="positive" if cr_eval >= 1.5 else "warning",
+            verdict="✅ Strong" if mb_checks["Current Ratio"] else "⚠️ Needs Improvement",
+            verdict_type="positive" if mb_checks["Current Ratio"] else "warning",
             why_it_matters="Short-term liquidity and solvency buffer"
         ),
     ]
@@ -1304,7 +1593,8 @@ async def get_stock_analysis(
         financial_status=financial_status,
         news=news_items
     )
-    _analysis_cache[sym] = {"time": time.time(), "data": response}
+    if info:
+        _analysis_cache[sym] = {"time": time.time(), "data": response}
     return response
 
 

@@ -34,6 +34,8 @@ class StockScanResponse(BaseModel):
     matches_found: int
     columns: List[str]
     stocks: List[Dict[str, Any]]
+    data_source: str = "cache"
+    cached_fallback_count: int = 0
 
 
 class StockCompanyItem(BaseModel):

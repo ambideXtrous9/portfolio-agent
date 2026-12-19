@@ -192,10 +192,12 @@ export function initStockScreener() {
     const merged = [];
     let totalScanned = 0;
     let matchesFound = 0;
+    let cachedFallbackCount = 0;
     let columns = ok[0].columns || [];
     for (const part of ok) {
       totalScanned += part.total_scanned || 0;
       matchesFound += part.matches_found || (part.stocks || []).length;
+      cachedFallbackCount += part.cached_fallback_count || 0;
       if ((!columns || columns.length === 0) && part.columns) columns = part.columns;
       for (const row of part.stocks || []) {
         const key = row["Symbol"] || row.symbol;
@@ -218,13 +220,29 @@ export function initStockScreener() {
       );
     }
 
+    const sliced = merged.slice(0, limit);
+    const hasRowSource = sliced.some((r) => Boolean(r._data_source));
+    const mergedCachedCount = hasRowSource
+      ? sliced.filter((r) => r._data_source !== "live").length
+      : cachedFallbackCount;
+    const mergedSource =
+      sliced.length === 0
+        ? "cache"
+        : mergedCachedCount === 0
+          ? "live"
+          : mergedCachedCount >= sliced.length
+            ? "cache"
+            : "mixed";
+
     return {
       universe: "ALL",
       mode: payload.mode,
       total_scanned: totalScanned,
       matches_found: matchesFound,
       columns,
-      stocks: merged.slice(0, limit),
+      stocks: sliced,
+      data_source: mergedSource,
+      cached_fallback_count: mergedCachedCount,
     };
   }
 
@@ -300,9 +318,19 @@ export function initStockScreener() {
     const universeLabel = (res.universe === 'all' || res.universe === 'ALL') ? 'NIFTY 500 + MICROCAP 250 (500 + 250)' : (res.universe || 'NIFTY500').toUpperCase();
     const scannedTxt = res.total_scanned ? ` (Scanned all ${res.total_scanned} stocks in ${universeLabel})` : '';
 
+    const fallbackCount = Number(res.cached_fallback_count || 0);
+    const sourceBadgeHtml =
+      res.mode === "profit_jump"
+        ? ` <span style="font-weight: 400; font-size: 0.85rem; opacity: 0.85;">• Quarterly profit cache snapshot</span>`
+        : fallbackCount > 0
+          ? ` <span style="font-weight: 400; font-size: 0.85rem; color: var(--terracotta-700);">• ${escapeHtml(String(fallbackCount))} row${fallbackCount === 1 ? "" : "s"} using cached snapshot (live quote unavailable)</span>`
+          : res.data_source === "live"
+            ? ` <span style="font-weight: 400; font-size: 0.85rem; opacity: 0.85;">• Live quotes synced</span>`
+            : "";
+
     container.innerHTML = `
       <div style="background-color: var(--sage-50); color: var(--sage-700); border: 1px solid var(--sage-200); border-radius: var(--st-radius-lg); padding: 0.75rem 1.25rem; margin-bottom: 1rem; font-weight: 600;">
-        <span>✅ ${countDisplay}</span>
+        <span>✅ ${countDisplay}</span>${sourceBadgeHtml}
       </div>
 
       ${dataDisplayHtml}
