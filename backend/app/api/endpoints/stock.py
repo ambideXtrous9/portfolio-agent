@@ -64,41 +64,126 @@ def get_fundamentals_cache() -> Dict[str, Any]:
 
 
 _market_data_cache: Dict[str, Dict[str, Any]] = {}
+_symbol_market_cache: Dict[str, Dict[str, Any]] = {}
 _MARKET_CACHE_TTL = 900  # 15 minutes TTL for market OHLCV downloads
+_yf_cache_configured = False
+
+# Vercel caps serverless functions at 60s (vercel.json maxDuration=60).
+# yfinance threads=True resolves to 2*cpu_count (only 2-4 threads on Vercel),
+# so downloading 750 tickers in one call blows past 60s and triggers 504.
+MARKET_DOWNLOAD_CHUNK_SIZE = 100
+MARKET_DOWNLOAD_THREADS = 20
+MARKET_DOWNLOAD_PER_TICKER_TIMEOUT = 6
+VERCEL_SCAN_BUDGET_SECONDS = 32.0
+LOCAL_SCAN_BUDGET_SECONDS = 50.0
 
 _analysis_cache: Dict[str, Dict[str, Any]] = {}
 _ANALYSIS_CACHE_TTL = 900  # 15 minutes TTL for full company analysis
 
 
-async def get_market_data(universe_name: str, symbols: List[str]):
-    u_key = universe_name.lower().strip()
-    now = time.time()
-    cached = _market_data_cache.get(u_key)
-    if cached and (now - cached["time"] < _MARKET_CACHE_TTL) and cached.get("data") is not None:
-        return cached["data"]
+def _extract_symbol_df(data: Any, sym: str, chunk_len: int) -> Optional[pd.DataFrame]:
+    """Extracts a single ticker's OHLCV DataFrame from a yfinance download result."""
+    if data is None or getattr(data, "empty", True):
+        return None
+    try:
+        if isinstance(data.columns, pd.MultiIndex):
+            level0 = data.columns.get_level_values(0)
+            if sym in level0:
+                df = data[sym]
+            elif sym in data.columns.get_level_values(-1):
+                df = data.xs(sym, axis=1, level=-1)
+            else:
+                return None
+        elif chunk_len == 1:
+            df = data
+        else:
+            return None
+        if df is None or df.empty:
+            return None
+        if "Close" in df.columns and df["Close"].dropna().empty:
+            return None
+        return df.copy()
+    except Exception:
+        return None
 
+
+async def get_market_data(universe_name: str, symbols: List[str]):
+    """Fetches 1mo OHLCV per symbol in bounded chunks within Vercel's timeout budget."""
+    global _yf_cache_configured
     import asyncio
+    import tempfile
 
     import yfinance as yf
-    try:
-        # yfinance is sync-only: run it in a worker thread so the event loop is not blocked
-        data = await asyncio.wait_for(
-            asyncio.to_thread(
-                yf.download,
-                symbols,
-                period="1mo",
-                interval="1d",
-                group_by="ticker",
-                threads=True,
-                progress=False,
-            ),
-            timeout=120.0,
-        )
-        _market_data_cache[u_key] = {"time": now, "data": data}
-        return data
-    except Exception as e:
-        print(f"Market download error for {u_key}: {e}")
-        return None
+
+    if not _yf_cache_configured and os.getenv("VERCEL"):
+        try:
+            yf.set_tz_cache_location(os.path.join(tempfile.gettempdir(), "py-yfinance"))
+        except Exception:
+            pass
+        _yf_cache_configured = True
+
+    u_key = universe_name.lower().strip()
+    now = time.time()
+    unique_symbols = list(dict.fromkeys(symbols))
+    result: Dict[str, pd.DataFrame] = {}
+    missing: List[str] = []
+
+    for sym in unique_symbols:
+        cached = _symbol_market_cache.get(sym)
+        if cached and (now - cached["time"] < _MARKET_CACHE_TTL) and cached.get("data") is not None:
+            result[sym] = cached["data"]
+        else:
+            missing.append(sym)
+
+    if not missing:
+        return result
+
+    budget = VERCEL_SCAN_BUDGET_SECONDS if os.getenv("VERCEL") else LOCAL_SCAN_BUDGET_SECONDS
+    deadline = time.monotonic() + budget
+    chunk_size = max(1, int(MARKET_DOWNLOAD_CHUNK_SIZE))
+
+    for start in range(0, len(missing), chunk_size):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            print(f"Market download budget reached for {u_key}: returning {len(result)}/{len(unique_symbols)} symbols")
+            break
+
+        chunk = missing[start : start + chunk_size]
+        thread_count = min(int(MARKET_DOWNLOAD_THREADS), len(chunk))
+        ticker_timeout = max(1, min(int(MARKET_DOWNLOAD_PER_TICKER_TIMEOUT), int(remaining)))
+        try:
+            # Explicit thread count avoids Vercel's 2-4 thread starvation; per-ticker timeout
+            # and chunk deadline guarantee we return partial data well before Vercel's 60s 504.
+            data = await asyncio.wait_for(
+                asyncio.to_thread(
+                    yf.download,
+                    chunk,
+                    period="1mo",
+                    interval="1d",
+                    group_by="ticker",
+                    threads=thread_count,
+                    timeout=ticker_timeout,
+                    progress=False,
+                ),
+                timeout=remaining,
+            )
+            stamp = time.time()
+            for sym in chunk:
+                sym_df = _extract_symbol_df(data, sym, len(chunk))
+                if sym_df is not None:
+                    _symbol_market_cache[sym] = {"time": stamp, "data": sym_df}
+                    result[sym] = sym_df
+        except asyncio.TimeoutError:
+            print(f"Market download timed out for {u_key} chunk {start // chunk_size + 1}: returning {len(result)}/{len(unique_symbols)} symbols")
+            break
+        except Exception as e:
+            print(f"Market download error for {u_key} chunk {start // chunk_size + 1}: {e}")
+            continue
+
+    if result:
+        _market_data_cache[u_key] = {"time": time.time(), "data": result}
+        return result
+    return None
 
 
 def _read_universe_csv(path: str, cache: dict) -> Optional[pd.DataFrame]:
@@ -263,7 +348,7 @@ async def scan_stocks(
 
             if market_data is not None:
                 try:
-                    stock_df = market_data[sym] if len(qualifying_symbols) > 1 else market_data
+                    stock_df = market_data.get(sym) if isinstance(market_data, dict) else (market_data[sym] if len(qualifying_symbols) > 1 else market_data)
                     if stock_df is not None and not stock_df.empty and len(stock_df) >= 5:
                         closes = stock_df["Close"].dropna()
                         opens = stock_df["Open"].dropna()
@@ -349,8 +434,8 @@ async def scan_stocks(
             if data is not None:
                 for sym in candidate_symbols:
                     try:
-                        stock_df = data[sym] if len(candidate_symbols) > 1 else data
-                        if stock_df.empty or len(stock_df) < 5:
+                        stock_df = data.get(sym) if isinstance(data, dict) else (data[sym] if len(candidate_symbols) > 1 else data)
+                        if stock_df is None or stock_df.empty or len(stock_df) < 5:
                             continue
                         closes = stock_df["Close"].dropna()
                         volumes = stock_df["Volume"].dropna()
@@ -480,8 +565,8 @@ async def scan_stocks(
             if data is not None:
                 for sym in candidate_symbols:
                     try:
-                        stock_df = data[sym] if len(candidate_symbols) > 1 else data
-                        if stock_df.empty or len(stock_df) < 5:
+                        stock_df = data.get(sym) if isinstance(data, dict) else (data[sym] if len(candidate_symbols) > 1 else data)
+                        if stock_df is None or stock_df.empty or len(stock_df) < 5:
                             continue
                         closes = stock_df["Close"].dropna()
                         opens = stock_df["Open"].dropna()

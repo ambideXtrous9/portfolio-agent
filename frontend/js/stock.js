@@ -56,21 +56,17 @@ export function initStockScreener() {
       multiResults.innerHTML = `<div class="st-caption"><span class="st-spinner"></span> Scanning ${universe === "ALL" ? "both NIFTY 500 + MICROCAP 250 universe (750 stocks)" : universe} for candidates matching <strong>${filterDesc}</strong>...</div>`;
 
       try {
-        const res = await fetchAPI("/stock/scan", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            universe: universe,
-            mode: "multibagger",
-            min_multibagger_green: 4,
-            include_bullish_engulfing: includeBullish,
-            include_volume_breakout: includeVolume,
-            limit: 50,
-          }),
+        const res = await runScanRequest({
+          universe: universe,
+          mode: "multibagger",
+          min_multibagger_green: 4,
+          include_bullish_engulfing: includeBullish,
+          include_volume_breakout: includeVolume,
+          limit: 50,
         });
         renderScanResults(multiResults, res, "multi");
       } catch (err) {
-        multiResults.innerHTML = `<div style="color: var(--terracotta-700); padding: 0.75rem 1rem; background: var(--terracotta-50); border: 1px solid var(--terracotta-200); border-radius: var(--st-radius);">⚠️ Scan error: ${escapeHtml(err.message)}</div>`;
+        multiResults.innerHTML = `<div style="color: var(--terracotta-700); padding: 0.75rem 1rem; background: var(--terracotta-50); border: 1px solid var(--terracotta-200); border-radius: var(--st-radius);">⚠️ Scan error: ${escapeHtml(formatScanError(err))}</div>`;
       } finally {
         btnMultiScan.disabled = false;
         btnMultiScan.innerHTML = "Run Multibagger Scan";
@@ -89,19 +85,15 @@ export function initStockScreener() {
       volResults.innerHTML = `<div class="st-caption"><span class="st-spinner"></span> Scanning complete ${universe} universe for top volume breakout candidates...</div>`;
 
       try {
-        const res = await fetchAPI("/stock/scan", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            universe: universe,
-            mode: "volume_breakout",
-            min_volume_ratio: 1.4,
-            limit: 25,
-          }),
+        const res = await runScanRequest({
+          universe: universe,
+          mode: "volume_breakout",
+          min_volume_ratio: 1.4,
+          limit: 25,
         });
         renderScanResults(volResults, res, "vol");
       } catch (err) {
-        volResults.innerHTML = `<div style="color: var(--terracotta-700); padding: 0.75rem 1rem; background: var(--terracotta-50); border: 1px solid var(--terracotta-200); border-radius: var(--st-radius);">⚠️ Scan error: ${escapeHtml(err.message)}</div>`;
+        volResults.innerHTML = `<div style="color: var(--terracotta-700); padding: 0.75rem 1rem; background: var(--terracotta-50); border: 1px solid var(--terracotta-200); border-radius: var(--st-radius);">⚠️ Scan error: ${escapeHtml(formatScanError(err))}</div>`;
       } finally {
         btnVolScan.disabled = false;
         btnVolScan.innerHTML = "Run Scan";
@@ -135,23 +127,105 @@ export function initStockScreener() {
       container.innerHTML = `<div class="st-caption"><span class="st-spinner"></span> Scanning complete ${universe} universe for top ${mode.replace(/_/g, ' ')} stocks...</div>`;
 
       try {
-        const res = await fetchAPI("/stock/scan", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            universe: universe,
-            mode: mode,
-            limit: 25,
-          }),
+        const res = await runScanRequest({
+          universe: universe,
+          mode: mode,
+          limit: 25,
         });
         renderScanResults(container, res, prefix);
       } catch (err) {
-        container.innerHTML = `<div style="color: var(--terracotta-700); padding: 0.75rem 1rem; background: var(--terracotta-50); border: 1px solid var(--terracotta-200); border-radius: var(--st-radius);">⚠️ Scan error: ${escapeHtml(err.message)}</div>`;
+        container.innerHTML = `<div style="color: var(--terracotta-700); padding: 0.75rem 1rem; background: var(--terracotta-50); border: 1px solid var(--terracotta-200); border-radius: var(--st-radius);">⚠️ Scan error: ${escapeHtml(formatScanError(err))}</div>`;
       } finally {
         btn.disabled = false;
         btn.innerHTML = "Run Scan";
       }
     });
+  }
+
+  function formatScanError(err) {
+    if (err?.status === 504) {
+      return "Live market data timed out (504). Please retry or scan NIFTY500 / MICROCAP250 separately.";
+    }
+    return err?.message || "Unexpected scan error.";
+  }
+
+  // Split ALL (750 stocks) live market-data scans across two parallel requests so each
+  // Vercel serverless invocation stays comfortably under the 60s function timeout.
+  async function runScanRequest(payload) {
+    const u = String(payload.universe || "").toUpperCase();
+    const needsLiveMarket =
+      payload.mode === "volume_breakout" ||
+      payload.mode === "bullish_engulfing" ||
+      (payload.mode === "multibagger" &&
+        (payload.include_bullish_engulfing || payload.include_volume_breakout));
+
+    if (u !== "ALL" || !needsLiveMarket) {
+      return await fetchAPI("/stock/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    }
+
+    const limit = payload.limit || 25;
+    const subPayloads = [
+      { ...payload, universe: "NIFTY500", limit },
+      { ...payload, universe: "MICROCAP250", limit },
+    ];
+    const settled = await Promise.allSettled(
+      subPayloads.map((p) =>
+        fetchAPI("/stock/scan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(p),
+        })
+      )
+    );
+
+    const ok = settled.filter((s) => s.status === "fulfilled").map((s) => s.value);
+    if (ok.length === 0) {
+      const firstErr = settled.find((s) => s.status === "rejected")?.reason;
+      throw firstErr || new Error("Scan failed for all universes.");
+    }
+
+    const seen = new Set();
+    const merged = [];
+    let totalScanned = 0;
+    let matchesFound = 0;
+    let columns = ok[0].columns || [];
+    for (const part of ok) {
+      totalScanned += part.total_scanned || 0;
+      matchesFound += part.matches_found || (part.stocks || []).length;
+      if ((!columns || columns.length === 0) && part.columns) columns = part.columns;
+      for (const row of part.stocks || []) {
+        const key = row["Symbol"] || row.symbol;
+        if (key && seen.has(key)) continue;
+        if (key) seen.add(key);
+        merged.push(row);
+      }
+    }
+
+    if (payload.mode === "volume_breakout") {
+      merged.sort((a, b) => (b._raw_ratio || 0) - (a._raw_ratio || 0));
+    } else if (payload.mode === "bullish_engulfing") {
+      merged.sort((a, b) => (b._raw_vr || 0) - (a._raw_vr || 0));
+    } else if (payload.mode === "multibagger") {
+      merged.sort(
+        (a, b) =>
+          (b._raw_score || 0) - (a._raw_score || 0) ||
+          (b._raw_roe || 0) - (a._raw_roe || 0) ||
+          (a._raw_pe || 9999) - (b._raw_pe || 9999)
+      );
+    }
+
+    return {
+      universe: "ALL",
+      mode: payload.mode,
+      total_scanned: totalScanned,
+      matches_found: matchesFound,
+      columns,
+      stocks: merged.slice(0, limit),
+    };
   }
 
   // Renders scan results with Streamlit styled success box, DataFrame table, and clickable rows
