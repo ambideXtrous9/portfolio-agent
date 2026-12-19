@@ -668,4 +668,253 @@ export async function apiClearChatHistory(threadId) {
   return await fetchAPI(`/chat/threads/${encodeURIComponent(threadId)}`, { method: "DELETE" });
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Autonomous Tour Planner Swarm API (POST SSE + Thread State)
+// ─────────────────────────────────────────────────────────────────────────────
+export async function apiGetTourThreadState(threadId) {
+  const base = getAPIBase();
+  const token = getAuthToken();
+  if (!token) return null;
+  try {
+    const res = await fetch(`${base}/tour/threads/${encodeURIComponent(threadId)}/state`, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      credentials: "include",
+    });
+    if (res.status === 404) return null;
+    if (res.status === 401) {
+      clearAuthToken();
+      clearAuthUser();
+      window.dispatchEvent(new CustomEvent("portfolio:unauthorized", { detail: { endpoint: "/tour/threads/state" } }));
+      return null;
+    }
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Streams typed SSE events from POST /api/tour/stream with automatic REST fallback.
+ * callbacks: { onStatus, onAgentState, onThinking, onToolResult, onClarification, onDone, onError }
+ */
+export function streamTourSwarm(
+  payload,
+  { onStatus, onAgentState, onThinking, onToolResult, onClarification, onDone, onError } = {}
+) {
+  const base = getAPIBase();
+  const token = getAuthToken();
+  if (!token) {
+    window.dispatchEvent(new CustomEvent("portfolio:unauthorized", { detail: { feature: "Autonomous Tour Planner" } }));
+    if (onError) onError("Authentication required. Please sign in to plan a trip.");
+    return { abort: () => {} };
+  }
+
+  const controller = new AbortController();
+  let aborted = false;
+  let receivedDone = false;
+  let receivedError = false;
+  let fallbackRan = false;
+  const SSE_IDLE_TIMEOUT_MS = 55000;
+
+  const parseChunk = (chunk) => {
+    let evName = "message";
+    const dataLines = [];
+    for (const line of chunk.split("\n")) {
+      if (line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        evName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length > 0) {
+      emitEvent(evName, dataLines.join("\n"));
+    }
+  };
+
+  const emitEvent = (eventName, rawData) => {
+    let data = rawData;
+    if (typeof rawData === "string") {
+      try {
+        data = JSON.parse(rawData);
+      } catch (_) {
+        data = { message: rawData };
+      }
+    }
+    switch (eventName) {
+      case "status":
+        if (onStatus) onStatus(data);
+        break;
+      case "agent_state":
+        if (onAgentState) onAgentState(data);
+        break;
+      case "thinking":
+        if (onThinking) onThinking(data);
+        break;
+      case "tool_result":
+        if (onToolResult) onToolResult(data);
+        break;
+      case "clarification":
+        if (onClarification) onClarification(data);
+        break;
+      case "done":
+        receivedDone = true;
+        if (onDone) onDone(data);
+        break;
+      case "error":
+        receivedError = true;
+        if (onError) onError(data?.message || "Tour planner error.");
+        break;
+      default:
+        break;
+    }
+  };
+
+  const runRestFallback = async () => {
+    if (receivedDone || receivedError || aborted || fallbackRan) return;
+    fallbackRan = true;
+    if (onStatus) {
+      onStatus({ node: "planner", message: "Switching to direct response mode...", elapsed: 0 });
+    }
+    try {
+      const res = await fetchAPI("/tour/plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      receivedDone = true;
+      if (onDone) {
+        onDone({
+          phase: res.phase || "plan",
+          thread_id: res.thread_id,
+          content: res.itinerary_markdown || "",
+          full_text: res.itinerary_markdown || "",
+          constraints: res.constraints || null,
+          clarification: res.clarification || null,
+          trip_plan: res.trip_plan || null,
+          agent_traces: res.agent_traces || [],
+          thinking_trace: res.thinking_trace || [],
+          critic_audit: res.critic_audit || null,
+          error_summary: res.error_summary || null,
+          elapsed: res.execution_time_seconds || 0,
+        });
+      }
+    } catch (err) {
+      if (!aborted && onError) {
+        onError(err?.message || "Request failed.");
+      }
+    }
+  };
+
+  const readWithIdleTimeout = (reader) => {
+    let timerId;
+    const timeoutPromise = new Promise((_, reject) => {
+      timerId = setTimeout(() => {
+        try {
+          controller.abort();
+        } catch (_) {}
+        reject(new Error("Stream timed out waiting for server response."));
+      }, SSE_IDLE_TIMEOUT_MS);
+    });
+    return Promise.race([
+      reader.read().finally(() => clearTimeout(timerId)),
+      timeoutPromise,
+    ]);
+  };
+
+  (async () => {
+    try {
+      const resp = await fetch(`${base}/tour/stream`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          Authorization: `Bearer ${token}`,
+        },
+        credentials: "include",
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+
+      if (resp.status === 401) {
+        receivedError = true;
+        clearAuthToken();
+        clearAuthUser();
+        window.dispatchEvent(new CustomEvent("portfolio:unauthorized", { detail: { endpoint: "/tour/stream" } }));
+        if (onError) onError("Session expired. Please sign in again.");
+        return;
+      }
+
+      if (!resp.ok) {
+        if ([404, 405, 502, 503, 504].includes(resp.status)) {
+          await runRestFallback();
+          return;
+        }
+        receivedError = true;
+        let msg = `Request failed (${resp.status})`;
+        try {
+          const errJson = await resp.json();
+          msg = errJson.detail || errJson.message || msg;
+        } catch (_) {}
+        if (onError) onError(msg);
+        return;
+      }
+
+      if (!resp.body) {
+        await runRestFallback();
+        return;
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (!aborted) {
+        const { value, done } = await readWithIdleTimeout(reader);
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+
+        let boundary;
+        while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+          const chunk = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          parseChunk(chunk);
+        }
+      }
+
+      // Flush final trailing frame even if server closed without trailing \n\n
+      if (!aborted && buffer.trim()) {
+        buffer += decoder.decode();
+        parseChunk(buffer);
+      }
+
+      if (!receivedDone && !receivedError && !aborted) {
+        await runRestFallback();
+      }
+    } catch (err) {
+      if (aborted || err?.name === "AbortError" || receivedError) return;
+      if (String(err?.message || "").includes("timed out")) {
+        receivedError = true;
+        if (onError) onError(err.message);
+        return;
+      }
+      await runRestFallback();
+    }
+  })();
+
+  return {
+    abort: () => {
+      aborted = true;
+      try {
+        controller.abort();
+      } catch (_) {}
+    },
+  };
+}
+
 
