@@ -30,6 +30,7 @@ class AuthDatabaseManager:
     def __init__(self):
         self.pool: Optional[Any] = None
         self._in_memory_users: Dict[str, Dict[str, Any]] = {}
+        self._in_memory_oauth_accounts: Dict[tuple, Dict[str, Any]] = {}
         self._in_memory_blacklist: set = set()
         self._in_memory_reset_tokens: Dict[str, Dict[str, Any]] = {}
         self._is_in_memory: bool = True
@@ -134,7 +135,8 @@ class AuthDatabaseManager:
                         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                         email VARCHAR(255) UNIQUE NOT NULL,
                         full_name VARCHAR(150),
-                        hashed_password VARCHAR(255) NOT NULL,
+                        hashed_password VARCHAR(255),
+                        avatar_url TEXT,
                         is_active BOOLEAN DEFAULT TRUE,
                         is_superuser BOOLEAN DEFAULT FALSE,
                         role VARCHAR(50) DEFAULT 'user',
@@ -142,6 +144,40 @@ class AuthDatabaseManager:
                         updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                     );
                     CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+
+                    DO $$
+                    BEGIN
+                        IF EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = current_schema()
+                              AND table_name = 'users'
+                              AND column_name = 'hashed_password'
+                              AND is_nullable = 'NO'
+                        ) THEN
+                            ALTER TABLE users ALTER COLUMN hashed_password DROP NOT NULL;
+                        END IF;
+
+                        IF NOT EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = current_schema()
+                              AND table_name = 'users'
+                              AND column_name = 'avatar_url'
+                        ) THEN
+                            ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
+                        END IF;
+                    END $$;
+
+                    CREATE TABLE IF NOT EXISTS oauth_accounts (
+                        id SERIAL PRIMARY KEY,
+                        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        provider VARCHAR(32) NOT NULL,
+                        provider_user_id VARCHAR(255) NOT NULL,
+                        provider_email VARCHAR(255),
+                        avatar_url TEXT,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                        UNIQUE(provider, provider_user_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_oauth_accounts_user_id ON oauth_accounts(user_id);
 
                     CREATE TABLE IF NOT EXISTS token_blacklist (
                         id SERIAL PRIMARY KEY,
@@ -195,7 +231,7 @@ class AuthDatabaseManager:
                     async with self.pool.connection() as conn:
                         async with conn.cursor() as cur:
                             await cur.execute(
-                                "SELECT id, email, full_name, hashed_password, is_active, is_superuser, role, created_at, updated_at "
+                                "SELECT id, email, full_name, hashed_password, avatar_url, is_active, is_superuser, role, created_at, updated_at "
                                 "FROM users WHERE LOWER(email) = %s",
                                 (normalized,),
                             )
@@ -229,7 +265,7 @@ class AuthDatabaseManager:
                     async with self.pool.connection() as conn:
                         async with conn.cursor() as cur:
                             await cur.execute(
-                                "SELECT id, email, full_name, hashed_password, is_active, is_superuser, role, created_at, updated_at "
+                                "SELECT id, email, full_name, hashed_password, avatar_url, is_active, is_superuser, role, created_at, updated_at "
                                 "FROM users WHERE id::text = %s",
                                 (str_id,),
                             )
@@ -313,6 +349,229 @@ class AuthDatabaseManager:
 
         # In-memory storage for local offline development only
         self._in_memory_users[email_normalized] = user_record
+        return user_record
+
+    async def upsert_oauth_user(
+        self,
+        provider: str,
+        provider_user_id: str,
+        email: str,
+        full_name: str,
+        avatar_url: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Resolves, auto-links (on verified email), or creates a user for an OAuth login."""
+        provider_norm = provider.strip().lower()
+        provider_uid = str(provider_user_id).strip()
+        email_normalized = email.strip().lower()
+        clean_name = (full_name or email_normalized.split("@", 1)[0]).strip()[:150] or "Explorer"
+        now = datetime.now(timezone.utc)
+        link_key = (provider_norm, provider_uid)
+
+        if settings.effective_auth_db_uri:
+            if self._is_in_memory or not self.pool:
+                await self._ensure_connected()
+
+            if self._is_in_memory or not self.pool:
+                err_detail = self.last_error or "Unable to establish connection to PostgreSQL"
+                logger.error(f"PostgreSQL configured but connection pool unavailable: {err_detail}")
+                raise RuntimeError(f"Database error: PostgreSQL database is configured but unavailable: {err_detail}")
+
+            unique_violation = getattr(getattr(psycopg, "errors", None), "UniqueViolation", ())
+            for attempt in range(2):
+                try:
+                    async with self.pool.connection() as conn:
+                        async with conn.transaction():
+                            async with conn.cursor() as cur:
+                                # 1. Existing provider link takes priority (survives email changes)
+                                await cur.execute(
+                                    """
+                                    SELECT u.id, u.email, u.full_name, u.hashed_password, u.avatar_url,
+                                           u.is_active, u.is_superuser, u.role, u.created_at, u.updated_at,
+                                           oa.provider_email AS oa_provider_email, oa.avatar_url AS oa_avatar_url
+                                    FROM oauth_accounts oa
+                                    JOIN users u ON u.id = oa.user_id
+                                    WHERE oa.provider = %s AND oa.provider_user_id = %s
+                                    """,
+                                    (provider_norm, provider_uid),
+                                )
+                                linked = await cur.fetchone()
+                                if linked:
+                                    user_dict = dict(linked)
+                                    oa_email = user_dict.pop("oa_provider_email", None)
+                                    oa_avatar = user_dict.pop("oa_avatar_url", None)
+                                    user_dict["id"] = str(user_dict["id"])
+                                    if not user_dict.get("is_active", True):
+                                        raise PermissionError("User account is deactivated.")
+                                    if oa_email != email_normalized or (avatar_url and oa_avatar != avatar_url):
+                                        await cur.execute(
+                                            "UPDATE oauth_accounts "
+                                            "SET provider_email = %s, avatar_url = COALESCE(%s, avatar_url) "
+                                            "WHERE provider = %s AND provider_user_id = %s",
+                                            (email_normalized, avatar_url, provider_norm, provider_uid),
+                                        )
+                                    if not user_dict.get("avatar_url") and avatar_url:
+                                        await cur.execute(
+                                            "UPDATE users SET avatar_url = %s, updated_at = %s WHERE id = %s",
+                                            (avatar_url, now, user_dict["id"]),
+                                        )
+                                        user_dict["avatar_url"] = avatar_url
+                                    return user_dict
+
+                                # 2. Auto-link to existing user with the same verified email
+                                await cur.execute(
+                                    "SELECT id, email, full_name, hashed_password, avatar_url, "
+                                    "is_active, is_superuser, role, created_at, updated_at "
+                                    "FROM users WHERE LOWER(email) = %s",
+                                    (email_normalized,),
+                                )
+                                existing = await cur.fetchone()
+                                if existing:
+                                    user_dict = dict(existing)
+                                    user_dict["id"] = str(user_dict["id"])
+                                    if not user_dict.get("is_active", True):
+                                        raise PermissionError("User account is deactivated.")
+                                    await cur.execute(
+                                        """
+                                        INSERT INTO oauth_accounts (user_id, provider, provider_user_id, provider_email, avatar_url)
+                                        VALUES (%s, %s, %s, %s, %s)
+                                        ON CONFLICT (provider, provider_user_id) DO NOTHING
+                                        """,
+                                        (user_dict["id"], provider_norm, provider_uid, email_normalized, avatar_url),
+                                    )
+                                    # If another request concurrently linked this provider_user_id, resolve canonical owner
+                                    if getattr(cur, "rowcount", 1) == 0:
+                                        await cur.execute(
+                                            """
+                                            SELECT u.id, u.email, u.full_name, u.hashed_password, u.avatar_url,
+                                                   u.is_active, u.is_superuser, u.role, u.created_at, u.updated_at
+                                            FROM oauth_accounts oa
+                                            JOIN users u ON u.id = oa.user_id
+                                            WHERE oa.provider = %s AND oa.provider_user_id = %s
+                                            """,
+                                            (provider_norm, provider_uid),
+                                        )
+                                        canonical = await cur.fetchone()
+                                        if canonical:
+                                            canon_dict = dict(canonical)
+                                            canon_dict["id"] = str(canon_dict["id"])
+                                            if not canon_dict.get("is_active", True):
+                                                raise PermissionError("User account is deactivated.")
+                                            return canon_dict
+                                    if not user_dict.get("avatar_url") and avatar_url:
+                                        await cur.execute(
+                                            "UPDATE users SET avatar_url = %s, updated_at = %s WHERE id = %s",
+                                            (avatar_url, now, user_dict["id"]),
+                                        )
+                                        user_dict["avatar_url"] = avatar_url
+                                    return user_dict
+
+                                # 3. Create new passwordless OAuth user and link identity atomically
+                                new_user_id = str(uuid.uuid4())
+                                await cur.execute(
+                                    """
+                                    INSERT INTO users (id, email, full_name, hashed_password, avatar_url, is_active, is_superuser, role, created_at, updated_at)
+                                    VALUES (%s, %s, %s, NULL, %s, TRUE, FALSE, 'user', %s, %s)
+                                    RETURNING id, email, full_name, hashed_password, avatar_url, is_active, is_superuser, role, created_at, updated_at
+                                    """,
+                                    (new_user_id, email_normalized, clean_name, avatar_url, now, now),
+                                )
+                                created_row = await cur.fetchone()
+                                user_dict = dict(created_row)
+                                user_dict["id"] = str(user_dict["id"])
+                                await cur.execute(
+                                    """
+                                    INSERT INTO oauth_accounts (user_id, provider, provider_user_id, provider_email, avatar_url)
+                                    VALUES (%s, %s, %s, %s, %s)
+                                    ON CONFLICT (provider, provider_user_id) DO NOTHING
+                                    """,
+                                    (user_dict["id"], provider_norm, provider_uid, email_normalized, avatar_url),
+                                )
+                                if getattr(cur, "rowcount", 1) == 0:
+                                    # Another worker linked (provider, provider_user_id) first: drop orphan and return canonical
+                                    await cur.execute("DELETE FROM users WHERE id = %s", (user_dict["id"],))
+                                    await cur.execute(
+                                        """
+                                        SELECT u.id, u.email, u.full_name, u.hashed_password, u.avatar_url,
+                                               u.is_active, u.is_superuser, u.role, u.created_at, u.updated_at
+                                        FROM oauth_accounts oa
+                                        JOIN users u ON u.id = oa.user_id
+                                        WHERE oa.provider = %s AND oa.provider_user_id = %s
+                                        """,
+                                        (provider_norm, provider_uid),
+                                    )
+                                    canonical = await cur.fetchone()
+                                    if canonical:
+                                        canon_dict = dict(canonical)
+                                        canon_dict["id"] = str(canon_dict["id"])
+                                        if not canon_dict.get("is_active", True):
+                                            raise PermissionError("User account is deactivated.")
+                                        return canon_dict
+                                return user_dict
+                except PermissionError:
+                    raise
+                except Exception as e:
+                    if unique_violation and isinstance(e, unique_violation) and attempt == 0:
+                        logger.info("Concurrent OAuth signup race resolved by retrying lookup for %s", provider_norm)
+                        continue
+                    self.last_error = f"{type(e).__name__}: {str(e)}"
+                    logger.error(f"Failed to upsert OAuth user in PostgreSQL: {self.last_error}")
+                    raise RuntimeError(f"Database error: Failed to save OAuth user ({self.last_error})") from e
+
+            raise RuntimeError("Database error: Unable to resolve OAuth user after retry.")
+
+        # In-memory storage for local offline development & unit tests
+        link = self._in_memory_oauth_accounts.get(link_key)
+        if link:
+            for u in self._in_memory_users.values():
+                if str(u.get("id")) == str(link["user_id"]):
+                    if not u.get("is_active", True):
+                        raise PermissionError("User account is deactivated.")
+                    link["provider_email"] = email_normalized
+                    link["avatar_url"] = avatar_url
+                    if not u.get("avatar_url") and avatar_url:
+                        u["avatar_url"] = avatar_url
+                        u["updated_at"] = now
+                    return u
+
+        existing = self._in_memory_users.get(email_normalized)
+        if existing:
+            if not existing.get("is_active", True):
+                raise PermissionError("User account is deactivated.")
+            self._in_memory_oauth_accounts[link_key] = {
+                "user_id": str(existing["id"]),
+                "provider": provider_norm,
+                "provider_user_id": provider_uid,
+                "provider_email": email_normalized,
+                "avatar_url": avatar_url,
+                "created_at": now,
+            }
+            if not existing.get("avatar_url") and avatar_url:
+                existing["avatar_url"] = avatar_url
+                existing["updated_at"] = now
+            return existing
+
+        user_id = str(uuid.uuid4())
+        user_record = {
+            "id": user_id,
+            "email": email_normalized,
+            "full_name": clean_name,
+            "hashed_password": None,
+            "avatar_url": avatar_url,
+            "is_active": True,
+            "is_superuser": False,
+            "role": "user",
+            "created_at": now,
+            "updated_at": now,
+        }
+        self._in_memory_users[email_normalized] = user_record
+        self._in_memory_oauth_accounts[link_key] = {
+            "user_id": user_id,
+            "provider": provider_norm,
+            "provider_user_id": provider_uid,
+            "provider_email": email_normalized,
+            "avatar_url": avatar_url,
+            "created_at": now,
+        }
         return user_record
 
     async def update_user_password(

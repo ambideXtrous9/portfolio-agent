@@ -36,6 +36,11 @@ async def validate_token_and_get_user(token: str) -> UserResponse:
             headers={"WWW-Authenticate": "Bearer"},
         ) from e
 
+    # Reject non-session tokens (e.g. password reset or OAuth CSRF state JWTs)
+    token_type = payload.get("token_type")
+    if token_type not in (None, "access"):
+        raise credentials_exception
+
     # 1. Check if token was blacklisted (logged out)
     token_jti = payload.get("jti")
     if token_jti:
@@ -68,6 +73,7 @@ async def validate_token_and_get_user(token: str) -> UserResponse:
         is_active=user_dict.get("is_active", True),
         is_superuser=user_dict.get("is_superuser", False),
         role=user_dict.get("role", "user"),
+        avatar_url=user_dict.get("avatar_url"),
         created_at=user_dict.get("created_at"),
     )
 

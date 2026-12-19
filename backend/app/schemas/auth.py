@@ -30,6 +30,7 @@ class UserResponse(BaseModel):
     is_active: bool = Field(default=True, description="Account active status")
     is_superuser: bool = Field(default=False, description="Superuser privilege status")
     role: str = Field(default="user", description="Assigned user role (user, admin, researcher)")
+    avatar_url: Optional[str] = Field(default=None, description="Optional HTTPS profile avatar URL")
     created_at: Optional[datetime] = Field(default=None, description="Account registration timestamp")
 
 
