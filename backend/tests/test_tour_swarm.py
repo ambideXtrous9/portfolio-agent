@@ -22,7 +22,6 @@ from backend.app.tour_swarm.schemas import (
     WeatherDay,
 )
 
-
 _ORIG_ASYNC_CLIENT = httpx.AsyncClient
 
 

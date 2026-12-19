@@ -1340,7 +1340,7 @@ async def run_critic(
             for k, val in zip(fx_keys, raw_fx, strict=False):
                 fx_results[k] = float(val) if _is_num(val) else None
         except (TimeoutError, asyncio.TimeoutError):
-            fx_results = {k: None for k in fx_keys}
+            fx_results = dict.fromkeys(fx_keys)
 
     stay_conv_map: Dict[int, Optional[float]] = {}
     for i, s in enumerate(stay_fx_targets):
