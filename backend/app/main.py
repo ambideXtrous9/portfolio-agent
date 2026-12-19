@@ -107,20 +107,14 @@ async def ensure_db_initialized(request: Request, call_next):
     if "/auth/oauth/" in path:
         return await call_next(request)
 
-    # Initialize auth_db on demand if needed
+    # Initialize auth_db and (for agent/chat routes) main db_manager concurrently to cut cold-start latency
+    init_coros = []
     if not auth_db_manager._initialized:
-        try:
-            await auth_db_manager.initialize()
-        except Exception:
-            pass
-
-    # Only initialize main db_manager (chat checkpointer) for agent/chat routes
-    if any(k in path for k in ("/chat", "/tour", "/harry")):
-        if not db_manager._initialized:
-            try:
-                await db_manager.initialize()
-            except Exception:
-                pass
+        init_coros.append(auth_db_manager.initialize())
+    if any(k in path for k in ("/chat", "/tour", "/harry")) and not db_manager._initialized:
+        init_coros.append(db_manager.initialize())
+    if init_coros:
+        await asyncio.gather(*init_coros, return_exceptions=True)
 
     return await call_next(request)
 

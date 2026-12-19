@@ -333,13 +333,48 @@ class DatabaseManager:
         """
         Guarantees the user owns the thread:
         - already owned by the user → no-op
-        - unclaimed → claimed by this user
-        - owned by someone else → raises PermissionError
+        - unclaimed → atomically claimed by this user (checks rowcount against races)
+        - owned by someone else or unverifiable under active Postgres → raises PermissionError
         """
+        uid = str(user_id)
+        norm_id = self.normalize_session_id(session_id)
+        if not self._is_in_memory and self.pool and POSTGRES_AVAILABLE:
+            try:
+                async with self.pool.connection() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            sql.SQL(
+                                "INSERT INTO {} (session_id, user_id) VALUES (%s, %s) "
+                                "ON CONFLICT (session_id) DO NOTHING"
+                            ).format(sql.Identifier(self.OWNERS_TABLE)),
+                            (norm_id, uid),
+                        )
+                        if cur.rowcount > 0:
+                            return
+                        await cur.execute(
+                            sql.SQL("SELECT user_id FROM {} WHERE session_id = %s").format(
+                                sql.Identifier(self.OWNERS_TABLE)
+                            ),
+                            (norm_id,),
+                        )
+                        row = await cur.fetchone()
+                        if not row or str(row[0]) != uid:
+                            raise PermissionError("Thread belongs to another user.")
+                        return
+            except PermissionError:
+                raise
+            except Exception as e:
+                logger.warning("Thread ownership check failed closed: %s", type(e).__name__)
+                raise PermissionError("Unable to verify thread ownership.") from e
+
         owner = await self.get_thread_owner(session_id)
-        if owner is not None and owner != str(user_id):
+        if owner is not None and str(owner) != uid:
             raise PermissionError("Thread belongs to another user.")
-        await self.claim_chat_thread(session_id, user_id)
+        claimed = await self.claim_chat_thread(session_id, uid)
+        if not claimed:
+            owner_after = await self.get_thread_owner(session_id)
+            if owner_after is None or str(owner_after) != uid:
+                raise PermissionError("Thread belongs to another user.")
 
     async def delete_thread_ownership(self, session_id: str) -> None:
         """Removes the ownership record alongside thread deletion."""

@@ -7,14 +7,38 @@
  * fully escaped and rendered in a <pre> block instead — never raw HTML.
  */
 
+let _domPurifyHookRegistered = false;
+
+function ensureDomPurifyHooks() {
+  if (_domPurifyHookRegistered || !window.DOMPurify?.addHook) return;
+  _domPurifyHookRegistered = true;
+  window.DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+    if (node.tagName === "A") {
+      const href = (node.getAttribute("href") || "").trim();
+      const lower = href.toLowerCase();
+      if (href && !href.startsWith("#") && !lower.startsWith("https://") && !lower.startsWith("http://") && !lower.startsWith("mailto:")) {
+        node.setAttribute("href", "#");
+      }
+      node.setAttribute("target", "_blank");
+      node.setAttribute("rel", "noopener noreferrer");
+    } else if (node.tagName === "IMG") {
+      const src = (node.getAttribute("src") || "").trim();
+      if (!src.toLowerCase().startsWith("https://")) {
+        node.removeAttribute("src");
+      }
+    }
+  });
+}
+
 export function renderSafeMarkdown(markdown) {
   const raw = markdown == null ? "" : String(markdown);
 
   if (window.marked && window.DOMPurify) {
     try {
+      ensureDomPurifyHooks();
       return window.DOMPurify.sanitize(window.marked.parse(raw), {
-        ALLOWED_ATTR: ["href", "title", "target", "rel", "src", "alt", "class"],
-        ADD_ATTR: ["target"],
+        ALLOWED_ATTR: ["href", "title", "target", "rel", "src", "alt"],
+        ADD_ATTR: ["target", "rel"],
       });
     } catch (err) {
       console.warn("[markdown] sanitize failed, escaping output", err);

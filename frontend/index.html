@@ -499,7 +499,7 @@
         <section class="st-tab-view" id="tab-tour">
           <div class="st-tab-header-row">
             <div class="st-tab-header-title">
-              <span class="st-eyebrow">Airbnb MCP &bull; Weather Real-Time Pipeline</span>
+              <span class="st-eyebrow">Multi-Agent Swarm &bull; Real Data &bull; Grounded Critic</span>
               <h1 class="serif-heading text-4xl sm:text-5xl font-light text-sand-900 leading-tight">
                 Autonomous Tour <span class="serif-italic font-normal">Planner</span>
               </h1>
@@ -539,12 +539,12 @@
               <div class="st-agent-scroll-area" id="tour-scroll-area">
                 <!-- Hero State (Welcoming light view) -->
                 <div class="st-agent-hero-view" id="tour-hero-view">
-                  <h1 class="st-agent-hero-title">What’s on the agenda today?</h1>
-                  <p class="st-agent-hero-subtitle">Query live Airbnb accommodations via MCP and real-time weather forecasts to curate verified vacation itineraries</p>
+                  <h1 class="st-agent-hero-title">Where are we heading next?</h1>
+                  <p class="st-agent-hero-subtitle">A 7-agent travel swarm that asks when details are unclear, queries live stays, weather, dining &amp; transit with honest fallbacks, and verifies every link before answering.</p>
 
-                  <!-- Usable Input Bar (Centered in Hero, No Placeholders) -->
+                  <!-- Usable Input Bar (Centered in Hero) -->
                   <div class="st-agent-input-bar">
-                    <input type="text" id="tour-user-input" class="st-agent-input-field" placeholder="Ask about destinations, Airbnb stays, itineraries..." autocomplete="off" />
+                    <input type="text" id="tour-user-input" class="st-agent-input-field" placeholder="Describe a trip — or try something vague and I'll ask..." autocomplete="off" />
                     <button type="button" class="st-agent-send-btn" id="tour-send-btn" title="Send Query">
                       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
                     </button>
@@ -552,21 +552,21 @@
 
                   <!-- Quick Action Prompts Grid -->
                   <div class="st-agent-prompts-grid">
+                    <button type="button" class="st-agent-prompt-item" data-query="Plan a surprise 4-day getaway somewhere warm">
+                      <span class="st-prompt-icon">🧭</span>
+                      <span class="st-prompt-text">Surprise 4-day warm getaway <em>(shows clarification card)</em></span>
+                    </button>
                     <button type="button" class="st-agent-prompt-item" data-query="Find beachfront Airbnb in Goa under ₹5000/night with live availability">
                       <span class="st-prompt-icon">🏖️</span>
-                      <span class="st-prompt-text">Find beachfront Airbnb stays in Goa under ₹5,000</span>
+                      <span class="st-prompt-text">Beachfront stays in Goa under ₹5,000/night</span>
                     </button>
                     <button type="button" class="st-agent-prompt-item" data-query="5 days scenic Switzerland itinerary with weather forecast &amp; train routes">
                       <span class="st-prompt-icon">✈️</span>
-                      <span class="st-prompt-text">5-day Switzerland itinerary with weather &amp; scenic trains</span>
+                      <span class="st-prompt-text">5-day Switzerland itinerary with weather &amp; trains</span>
                     </button>
-                    <button type="button" class="st-agent-prompt-item" data-query="Tokyo 3-day cultural exploration with Airbnb accommodations and budget breakdown">
-                      <span class="st-prompt-icon">🌐</span>
-                      <span class="st-prompt-text">Search Airbnb accommodations &amp; live forecast in Tokyo</span>
-                    </button>
-                    <button type="button" class="st-agent-prompt-item" data-query="4 days weekend getaway to Manali for 2 adults with Airbnb stays">
-                      <span class="st-prompt-icon">🎒</span>
-                      <span class="st-prompt-text">Weekend mountain retreat near Manali or Rishikesh</span>
+                    <button type="button" class="st-agent-prompt-item" data-query="Tokyo 3-day cultural exploration with Airbnb accommodations and food budget breakdown">
+                      <span class="st-prompt-icon">🍜</span>
+                      <span class="st-prompt-text">Tokyo 3-day culture, food &amp; sourced budget guide</span>
                     </button>
                   </div>
                 </div>
